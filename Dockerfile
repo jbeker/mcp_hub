@@ -34,7 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Node.js (provides npx) — pinned to the current Active LTS line.
-ENV NODE_VERSION=24.18.0
+ENV NODE_VERSION=26.13.1
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
