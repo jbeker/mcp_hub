@@ -29,8 +29,10 @@ WORKDIR /app
 
 # `nftables` is used by the entrypoint to restrict sandbox-UID network egress;
 # `mount` (util-linux) is already present and is used to remount /proc hidepid.
+# `libatomic1` is a link-time dependency of the official node binaries from 26
+# onwards and is not part of debian-slim.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl xz-utils libssl3 git nftables \
+        ca-certificates curl xz-utils libssl3 libatomic1 git nftables \
     && rm -rf /var/lib/apt/lists/*
 
 # Node.js (provides npx) — pinned to the current Active LTS line.
