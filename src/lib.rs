@@ -80,6 +80,12 @@ pub struct AppState {
     /// Routes backend `notifications/progress` back to the client whose call
     /// started them (see [`crate::proxy::progress`]).
     pub progress: crate::proxy::progress::Progress,
+    /// Seals the `requestState` the hub hands a client when a backend asks for
+    /// input mid-call (MRTR, SEP-2322), so the retry can be matched back to the
+    /// backend round it belongs to without the hub keeping that state itself.
+    /// Keyed from the master key, so a restart invalidates in-flight rounds —
+    /// which a restart does anyway, since the backend's own state is gone too.
+    pub request_state: Arc<rmcp::model::RequestStateCodec>,
     /// Serializes git-source builds (they are slow and disk-bound).
     pub build_lock: Arc<tokio::sync::Mutex<()>>,
     /// The `/mcp` endpoint's session store. Shared with the proxy router so the
@@ -161,6 +167,9 @@ impl AppState {
             backend_slots,
             backend_pool: Arc::new(crate::proxy::pool::BackendPool::default()),
             progress: crate::proxy::progress::Progress::default(),
+            request_state: Arc::new(rmcp::model::RequestStateCodec::try_new(
+                derive_request_state_key(&config.master_key).to_vec(),
+            )?),
             build_lock: Arc::new(tokio::sync::Mutex::new(())),
             session_manager: Arc::new(LocalSessionManager::default()),
             reload_epochs: Arc::new(Mutex::new(HashMap::new())),
@@ -494,6 +503,16 @@ async fn healthz() -> &'static str {
 }
 
 /// Expand the 32-byte master key into a 64-byte cookie-signing key.
+/// Derive the MRTR `requestState` signing key from the master key, in its own
+/// domain so it is not the cookie key under another name.
+fn derive_request_state_key(master: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"hub-request-state-1");
+    h.update(master);
+    h.finalize().into()
+}
+
 pub fn derive_cookie_key(master: &[u8; 32]) -> Key {
     use sha2::{Digest, Sha256};
     let mut material = Vec::with_capacity(64);

@@ -12,15 +12,15 @@
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResult, ListPromptsResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
-    Prompt, PromptMessage, ReadResourceRequestParams, ReadResourceResult, Resource,
-    ResourceContents, Role, ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequest,
+    ElicitRequestParams, GetPromptRequestParams, GetPromptResult, InputRequest, InputRequests,
+    InputRequiredResult, ListPromptsResult, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ProgressNotificationParam, Prompt, PromptMessage,
+    ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents, Role,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
-use rmcp::{
-    tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
-};
+use rmcp::{tool, tool_router, ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use serde::Deserialize;
 
 const RES_URI: &str = "mock://greeting";
@@ -100,6 +100,15 @@ impl Mock {
         Ok(CallToolResult::success(vec![ContentBlock::text("done")]))
     }
 
+    /// Listed through the router so it appears in `tools/list`; the call itself
+    /// is intercepted in `call_tool` above, which is where MRTR lives.
+    #[tool(description = "Ask the caller who to greet, then greet them (tests MRTR relay)")]
+    async fn ask(&self) -> Result<CallToolResult, McpError> {
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            "unreachable",
+        )]))
+    }
+
     #[tool(description = "Report this server process's PID (used to test backend pooling)")]
     async fn pid(&self) -> Result<CallToolResult, McpError> {
         Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -108,8 +117,61 @@ impl Mock {
     }
 }
 
-#[tool_handler]
 impl ServerHandler for Mock {
+    /// Hand-written (so `#[tool_handler]` is not used) to let `ask` answer with
+    /// an MRTR input request before it completes; every other tool goes to the
+    /// router unchanged.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if request.name == "ask" {
+            return Ok(
+                match request.input_responses.as_ref().and_then(|r| r.get("who")) {
+                    // Round two: the client answered, so finish with what it said.
+                    Some(answer) => {
+                        let name = answer
+                            .get("content")
+                            .and_then(|c| c.get("name"))
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("nobody");
+                        let state = request.request_state.as_deref().unwrap_or("none");
+                        CallToolResult::success(vec![ContentBlock::text(format!(
+                            "hello {name} (state {state})"
+                        ))])
+                        .into()
+                    }
+                    // Round one: ask who to greet.
+                    None => {
+                        let mut requests = InputRequests::new();
+                        requests.insert(
+                            "who".to_string(),
+                            InputRequest::Elicitation(ElicitRequest::new(
+                                ElicitRequestParams::FormElicitationParams {
+                                    meta: None,
+                                    message: "Who should I greet?".into(),
+                                    requested_schema: serde_json::from_value(serde_json::json!({
+                                        "type": "object",
+                                        "properties": { "name": { "type": "string" } },
+                                        "required": ["name"]
+                                    }))
+                                    .unwrap(),
+                                },
+                            )),
+                        );
+                        CallToolResponse::InputRequired(InputRequiredResult::new(
+                            Some(requests),
+                            Some("mock-round-1".into()),
+                        ))
+                    }
+                },
+            );
+        }
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
+    }
+
     // Defined by hand (the macro skips it) so `MOCK_LIST_DELAY_MS` can stall
     // the reply — exercising the hub's per-backend list timeout.
     async fn list_tools(

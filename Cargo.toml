@@ -60,6 +60,11 @@ rmcp = { version = "3", features = [
     "server",
     "client",
     "macros",
+    # Elicitation types (to relay a backend's input requests) and the sealed
+    # `requestState` codec that correlates an MRTR retry with the backend round
+    # it belongs to.
+    "elicitation",
+    "request-state",
     "server-side-http",
     "tower",
     "transport-streamable-http-server",

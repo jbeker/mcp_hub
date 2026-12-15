@@ -7,11 +7,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use axum::http::{header, HeaderValue};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, GetPromptRequestParams,
-    GetPromptResult, Implementation, InitializeResult, ProgressNotificationParam, ProgressToken,
-    Prompt, ReadResourceRequestParams, ReadResourceResult, RequestMetaObject, Resource,
-    ResourceContents, ResourceTemplate, ServerCapabilities, ServerResult, Tool,
+    GetPromptResult, Implementation, InitializeResult, InputRequiredResult, InputResponses,
+    ProgressNotificationParam, ProgressToken, Prompt, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResult, RequestMetaObject, Resource, ResourceContents, ResourceTemplate,
+    ServerCapabilities, ServerResult, Tool,
 };
-use rmcp::service::{serve_client, NotificationContext, Peer, PeerRequestOptions, RunningService};
+use rmcp::service::{
+    serve_client_with_lifecycle, ClientLifecycleMode, NotificationContext, Peer,
+    PeerRequestOptions, RunningService,
+};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, RoleServer};
@@ -19,6 +23,21 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::instances::ServerDef;
 use crate::proxy::progress::{self, Progress, ProgressGuard};
+
+/// What a backend answered a tool call with.
+pub enum BackendCall {
+    /// The call finished.
+    Complete(CallToolResult),
+    /// The call needs client-side input first; retry it with a [`CallRound`].
+    InputRequired(InputRequiredResult),
+}
+
+/// One continuation of a multi round-trip call: what the client answered, and
+/// the state the backend asked to have echoed back with it.
+pub struct CallRound {
+    pub input_responses: InputResponses,
+    pub request_state: Option<String>,
+}
 
 /// A live connection to one backend MCP server.
 pub struct Backend {
@@ -288,18 +307,26 @@ impl Backend {
     /// names the client peer and token that this call's progress notifications
     /// belong to; the route is registered under the token rmcp assigns to the
     /// upstream request, which is only knowable once the request is sent.
+    /// `round` carries an MRTR continuation: the responses the client gave to
+    /// this backend's previous input requests, and the state it asked to have
+    /// echoed back.
     pub async fn call_tool(
         &self,
         original_name: String,
         arguments: Option<serde_json::Map<String, serde_json::Value>>,
         meta: Option<RequestMetaObject>,
         progress_to: Option<(Peer<RoleServer>, ProgressToken)>,
-    ) -> Result<CallToolResult> {
+        round: Option<CallRound>,
+    ) -> Result<BackendCall> {
         let mut params = CallToolRequestParams::new(original_name);
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
         params.meta = meta;
+        if let Some(round) = round {
+            params.input_responses = Some(round.input_responses);
+            params.request_state = round.request_state;
+        }
         let ctx = || format!("calling tool on '{}'", self.namespace);
 
         // Sent as a cancellable request purely to learn the progress token rmcp
@@ -320,7 +347,11 @@ impl Backend {
             )
         });
         match handle.await_response().await.with_context(ctx)? {
-            ServerResult::CallToolResult(result) => Ok(result),
+            ServerResult::CallToolResult(result) => Ok(BackendCall::Complete(result)),
+            // The backend needs something from a human before it can finish
+            // (MRTR, SEP-2322). The hub does not answer it — the caller does —
+            // so the request is handed back up untouched.
+            ServerResult::InputRequiredResult(result) => Ok(BackendCall::InputRequired(result)),
             other => bail!("backend '{}' answered with {other:?}", self.namespace),
         }
     }
@@ -347,10 +378,11 @@ impl Backend {
 
 /// The hub's MCP *client* side, one per backend connection.
 ///
-/// It declares no client capabilities — the hub offers backends no sampling,
-/// elicitation or roots, all of which the 2026-07-28 revision either deprecates
-/// or reshapes — and exists to relay the one server-to-client message that does
-/// pass through a proxy today: progress for an in-flight call.
+/// It declares elicitation and nothing else: sampling and roots are deprecated
+/// upstream and unsupported by Claude, while an elicitation is something a proxy
+/// can genuinely carry — the backend's request goes to whichever client made the
+/// call, and that client's answer comes back. Its other job is relaying progress
+/// for an in-flight call.
 #[derive(Clone)]
 pub struct BackendClient {
     progress: Progress,
@@ -369,6 +401,23 @@ impl BackendClient {
 }
 
 impl rmcp::ClientHandler for BackendClient {
+    /// Tell backends the hub can carry an elicitation. The hub never answers
+    /// one itself: it relays the request to whichever client made the call and
+    /// relays the answer back (see `HubProxy::call_tool`). A pooled backend is
+    /// shared between a user's clients, so this is a statement about the hub,
+    /// not about the client on the other end — a caller that cannot answer gets
+    /// a tool error saying so.
+    fn get_info(&self) -> rmcp::model::ClientConfig {
+        let mut info = rmcp::model::ClientConfig::default();
+        info.capabilities.elicitation = Some(
+            rmcp::model::ElicitationCapability::new()
+                .with_form(rmcp::model::FormElicitationCapability::new())
+                .with_url(rmcp::model::UrlElicitationCapability::new()),
+        );
+        info.client_info = Implementation::new("mcp-hub", env!("CARGO_PKG_VERSION"));
+        info
+    }
+
     async fn on_progress(
         &self,
         params: ProgressNotificationParam,
@@ -392,7 +441,19 @@ where
     T: rmcp::transport::IntoTransport<RoleClient, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let fut = serve_client(BackendClient::new(progress, instance_id), transport);
+    // `Auto`: probe with `server/discover` and fall back to `initialize` when
+    // the backend answers that it is legacy. 2026-07-28 is worth preferring
+    // because only that revision lets a backend ask the user for input mid-call
+    // (MRTR). A backend that answers the probe neither way delays the connect
+    // until the SDK's ten-second discover timeout, which `secs` then bounds.
+    let fut = serve_client_with_lifecycle(
+        BackendClient::new(progress, instance_id),
+        transport,
+        ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+        },
+    );
     if secs == 0 {
         return Ok(fut.await?);
     }

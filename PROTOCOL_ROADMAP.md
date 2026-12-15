@@ -11,9 +11,10 @@ clients get 2026-07-28 served statelessly. It declares tools, resources, prompts
 and their `list_changed` notifications, and accepts `subscriptions/listen` for
 the stateless equivalent.
 
-Toward backends the hub is still a 2025-11-25 `initialize` client, and the
-handler it gives them relays progress but declares no client capabilities — so a
-backend cannot yet ask the user anything through the hub (item 3).
+Toward backends it connects with the `Auto` lifecycle — `server/discover` first,
+`initialize` when the backend reports it is legacy — and the handler it gives them
+relays progress and declares elicitation, so a backend can ask the caller for
+input mid-call.
 
 The 2026-07-28 revision is the largest change since authorization landed. It
 removes `initialize`, `Mcp-Session-Id`, server-to-client requests, the HTTP GET
@@ -72,18 +73,33 @@ Not covered, deliberately: CIMD documents are cached for a fixed hour rather tha
 by their HTTP cache headers (a SHOULD), and the fetch refuses redirects outright,
 so a client whose metadata URL redirects must publish at the final URL.
 
-## 3. Elicitation passthrough
+## 3. Elicitation passthrough — *done 2026-12-15*
 
-The largest user-visible gap. Backends that need to ask a human something
-(`dndbeyond__setup_auth`, OAuth setup flows generally) cannot, because the hub
-declares no elicitation capability to them and has no route to the real client.
+A backend that needs to ask a human something — `dndbeyond__setup_auth`, OAuth
+setup flows generally — can now do it through the hub, on `tools/call`.
 
-Under 2026-07-28 this stops being a server-to-client request and becomes an
-ordinary result: `resultType: "input_required"` carrying `inputRequests`,
-answered by re-sending the original call with `inputResponses`. A proxy can
-forward that almost verbatim, correlating retries through its own `requestState`.
-Claude supports elicitation in Claude Code and in connectors, but only on
-2026-07-28 — so this waits on item 4.
+The hub connects to backends with the `Auto` lifecycle, preferring 2026-07-28 and
+falling back to `initialize` when a backend reports it is legacy, and declares the
+elicitation capability to them. A backend's `input_required` result is relayed to
+the caller as the hub's own: the `inputRequests` pass through untouched, and the
+backend's `requestState` is sealed into the hub's own handle (HMAC, keyed from the
+master key, bound to the calling account and the tool name). On retry the hub
+opens the handle, hands the backend back its own state along with the client's
+`inputResponses`, and the backend finishes. A handle that does not open — forged,
+or minted for another user or tool — is refused rather than guessed at.
+
+Two deliberate limits:
+
+- **Only tool calls.** `resources/read` and `prompts/get` can carry input
+  requests too, but the hub reads those through the SDK's own helpers, which
+  fulfil an input request locally. With no human behind the hub's client handler
+  the default decline applies, so a backend eliciting on those paths is told the
+  user declined rather than being left waiting.
+- **The caller must be on 2026-07-28.** The capability the hub declares to a
+  backend is a statement about the hub, not about whichever of a user's clients
+  made the call — a pooled backend is shared between them. A caller on an older
+  revision gets a tool error naming the revision it would need, instead of the
+  SDK's bare protocol error.
 
 ## 4. Upgrade `rmcp` 2.1 → 3.x and negotiate 2026-07-28 — *done 2026-12-15*
 
@@ -105,13 +121,14 @@ The hub runs on `rmcp` 3.14 and serves both lifecycles: a client that sends
 - **Observability**: `subscriptions` joins `active_sessions` in runtime stats
   and `/metrics`, since a 2026-07-28 client never appears in the latter.
 
-Still open from the original plan:
+Still open from the original plan: pagination, `Mcp-Method`/`Mcp-Name` on
+outbound requests, and the Tasks extension (item 5).
 
-- The hub's own client connections to backends still use the `initialize`
-  lifecycle. Moving them to `Discover`/`Auto` is what item 3 needs, and brings
-  its own risk: the auto-probe waits on a backend that answers neither way.
-- Pagination, `Mcp-Method`/`Mcp-Name` on outbound requests, and the Tasks
-  extension remain untouched.
+One risk carried by item 3's switch to the `Auto` lifecycle for backends: a
+backend that answers the `server/discover` probe neither with a result nor with
+an error delays its connect until the SDK's ten-second discover timeout, which
+the hub's own connect timeout then bounds. A backend that answers with
+`-32601`, as SDK-based servers do, falls back immediately.
 
 Both lifecycles stay supported in parallel: Anthropic's connector docs still cite
 the 2025-03-26 / 06-18 / 11-25 authorization specs for the hosted client, and many

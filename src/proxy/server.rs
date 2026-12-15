@@ -6,10 +6,11 @@
 //! a reconnecting client reuses warm backends instead of cold-starting them.
 
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, GetPromptRequestParams, GetPromptResponse,
-    Icon, Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities, ServerConfig, SubscriptionFilter,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    GetPromptRequestParams, GetPromptResponse, Icon, Implementation, InputRequiredResult,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    SealOptions, ServerCapabilities, ServerConfig, SubscriptionFilter,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -29,7 +30,7 @@ use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use tokio::sync::Mutex;
 
-use crate::proxy::backend::{unwrap_uri, Backend};
+use crate::proxy::backend::{unwrap_uri, Backend, BackendCall, CallRound};
 use crate::proxy::{management, AuthedUser, McpEndpoint};
 use crate::AppState;
 
@@ -168,6 +169,95 @@ impl HubProxy {
             }
         }
         Ok(authed)
+    }
+
+    /// What a multi round-trip call's state is bound to: the account and the
+    /// tool. The hub's sealed `requestState` only opens for the same pair, so
+    /// one user's half-finished call cannot be continued by another, nor
+    /// replayed against a different tool.
+    fn round_binding(user_id: &str, tool: &str) -> Vec<u8> {
+        format!("{user_id}|{tool}").into_bytes()
+    }
+
+    /// Read an MRTR continuation out of an incoming call, if it is one: the
+    /// responses the client supplied, plus the backend's own request state,
+    /// recovered from the hub's sealed handle.
+    ///
+    /// A handle that does not open — tampered with, bound to another user or
+    /// tool, or minted by a hub with a different key — is a bad request, not a
+    /// silent new call: finishing the backend's round with the wrong state
+    /// would be worse than refusing.
+    fn continuation(
+        &self,
+        request: &CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<Option<CallRound>, McpError> {
+        if request.request_state.is_none() && request.input_responses.is_none() {
+            return Ok(None);
+        }
+        let user_id = Self::authed(context)?.user_id;
+        let backend_state = match request.request_state.as_deref() {
+            None => None,
+            Some(sealed) => {
+                let opened = self
+                    .state
+                    .request_state
+                    .open_with(sealed, &Self::round_binding(&user_id, &request.name))
+                    .map_err(|_| {
+                        McpError::invalid_params(
+                            "requestState does not belong to this call; start the call again",
+                            None,
+                        )
+                    })?;
+                // An empty payload means the backend asked for input without
+                // state of its own.
+                (!opened.is_empty()).then(|| String::from_utf8_lossy(&opened).into_owned())
+            }
+        };
+        Ok(Some(CallRound {
+            input_responses: request.input_responses.clone().unwrap_or_default(),
+            request_state: backend_state,
+        }))
+    }
+
+    /// Hand a backend's input request to the caller as the hub's own, resealing
+    /// the backend's state so the retry can be matched back to this round.
+    ///
+    /// Only a client on 2026-07-28 or newer can carry one. An older client gets
+    /// a tool error that says what happened, rather than the SDK's bare protocol
+    /// error, because from its side the call simply cannot be completed.
+    fn relay_input_request(
+        &self,
+        mut input_required: InputRequiredResult,
+        tool: &str,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let carries_input_requests = context
+            .meta
+            .protocol_version()
+            .or_else(|| {
+                context
+                    .peer
+                    .peer_info()
+                    .as_deref()
+                    .map(|info| info.protocol_version.clone())
+            })
+            .is_some_and(|version| !version.has_initialize());
+        if !carries_input_requests {
+            let message = format!(
+                "'{tool}' needs to ask you for input before it can run, which \
+                 requires a client on MCP protocol revision 2026-07-28 or newer."
+            );
+            return Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into());
+        }
+
+        let user_id = Self::authed(context)?.user_id;
+        let payload = input_required.request_state.unwrap_or_default();
+        input_required.request_state = Some(self.state.request_state.seal_with(
+            payload.as_bytes(),
+            &SealOptions::new().associated_data(&Self::round_binding(&user_id, tool)),
+        ));
+        Ok(CallToolResponse::InputRequired(input_required))
     }
 
     /// Bind, then return the group's slice of the user's live backends from the
@@ -492,11 +582,21 @@ impl ServerHandler for HubProxy {
         meta.remove("progressToken");
         let meta = (!meta.is_empty()).then_some(meta);
 
+        // Is this a retry of a call the backend could not finish? The client
+        // echoes the hub's own sealed state, which carries the backend's.
+        let round = self.continuation(&request, &context)?;
+
         let t0 = std::time::Instant::now();
         let outcome = self
             .with_call_timeout(
                 &request.name,
-                backend.call_tool(original.to_string(), request.arguments, meta, progress_to),
+                backend.call_tool(
+                    original.to_string(),
+                    request.arguments,
+                    meta,
+                    progress_to,
+                    round,
+                ),
             )
             .await;
         let elapsed = t0.elapsed();
@@ -522,7 +622,16 @@ impl ServerHandler for HubProxy {
                 );
                 return Err(McpError::internal_error(format!("{e:#}"), None));
             }
-            Ok(Ok(result)) => {
+            Ok(Ok(BackendCall::InputRequired(input_required))) => {
+                record(None);
+                tracing::debug!(
+                    namespace = %ns,
+                    tool = %request.name,
+                    "backend asked the caller for input"
+                );
+                return self.relay_input_request(input_required, &request.name, &context);
+            }
+            Ok(Ok(BackendCall::Complete(result))) => {
                 record(if result.is_error == Some(true) {
                     Some(crate::metrics::ErrorKind::ToolError)
                 } else {

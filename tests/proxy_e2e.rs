@@ -2656,3 +2656,132 @@ async fn subscriptions_deliver_tool_list_changes() {
 
     let _ = client.cancel().await;
 }
+
+/// Open a stateless 2026-07-28 client against a group endpoint.
+async fn connect_stateless(
+    base: &str,
+    path: &str,
+    token: String,
+) -> RunningService<RoleClient, ()> {
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("{base}{path}")).auth_header(token);
+    rmcp::service::serve_client_with_lifecycle(
+        (),
+        StreamableHttpClientTransport::from_config(config),
+        rmcp::service::ClientLifecycleMode::Discover {
+            preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .expect("stateless client should connect")
+}
+
+/// A backend that needs to ask the user something answers with an input request
+/// (MRTR). The hub relays it to the caller under its own `requestState`, and the
+/// caller's answer reaches the backend, which then completes.
+#[tokio::test]
+async fn backend_input_requests_reach_the_caller() {
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend().await;
+    let client = connect_stateless(
+        &base,
+        "/mcp/g",
+        group_token(&state, &base, &user_id, "client"),
+    )
+    .await;
+
+    // `call_tool_once` leaves the round trip to the test instead of letting the
+    // SDK fulfil it through the (capability-less) client handler.
+    let first = client
+        .call_tool_once(CallToolRequestParams::new("mock__ask"))
+        .await
+        .unwrap();
+    let rmcp::model::CallToolResponse::InputRequired(asked) = first else {
+        panic!("expected an input request, got {first:?}");
+    };
+    let requests = asked.input_requests.expect("input requests");
+    assert!(requests.contains_key("who"), "{requests:?}");
+    let sealed = asked.request_state.expect("hub request state");
+    // The hub seals its own handle rather than passing the backend's through.
+    assert_ne!(sealed, "mock-round-1");
+
+    // Answer it the way a client would, echoing the state back verbatim.
+    let mut responses = rmcp::model::InputResponses::new();
+    responses.insert(
+        "who".to_string(),
+        serde_json::json!({"action": "accept", "content": {"name": "alice"}}),
+    );
+    let mut retry = CallToolRequestParams::new("mock__ask");
+    retry.input_responses = Some(responses);
+    retry.request_state = Some(sealed);
+    let second = client.call_tool_once(retry).await.unwrap();
+    let rmcp::model::CallToolResponse::Complete(done) = second else {
+        panic!("expected completion, got {second:?}");
+    };
+    let text = done.content[0].as_text().unwrap().text.clone();
+    // The backend sees its *own* state on the retry, not the hub's handle.
+    assert_eq!(text, "hello alice (state mock-round-1)");
+
+    let _ = client.cancel().await;
+}
+
+/// A `requestState` the hub did not mint — or one minted for another tool — is
+/// refused rather than passed to a backend as if it were that round's state.
+#[tokio::test]
+async fn forged_request_state_is_refused() {
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend().await;
+    let client = connect_stateless(
+        &base,
+        "/mcp/g",
+        group_token(&state, &base, &user_id, "client"),
+    )
+    .await;
+
+    let mut responses = rmcp::model::InputResponses::new();
+    responses.insert(
+        "who".to_string(),
+        serde_json::json!({"action": "accept", "content": {"name": "mallory"}}),
+    );
+    let mut forged = CallToolRequestParams::new("mock__ask");
+    forged.input_responses = Some(responses.clone());
+    forged.request_state = Some("rs1.not-a-real-handle".into());
+    assert!(client.call_tool_once(forged).await.is_err());
+
+    // A handle minted for one tool must not open for another.
+    let first = client
+        .call_tool_once(CallToolRequestParams::new("mock__ask"))
+        .await
+        .unwrap();
+    let rmcp::model::CallToolResponse::InputRequired(asked) = first else {
+        panic!("expected an input request");
+    };
+    let mut wrong_tool = CallToolRequestParams::new("mock__echo");
+    wrong_tool.arguments = args(serde_json::json!({"msg": "hi"}));
+    wrong_tool.input_responses = Some(responses);
+    wrong_tool.request_state = asked.request_state;
+    assert!(client.call_tool_once(wrong_tool).await.is_err());
+
+    let _ = client.cancel().await;
+}
+
+/// A client that cannot carry an input request gets a tool error saying so,
+/// rather than the SDK's bare protocol error about revisions.
+#[tokio::test]
+async fn legacy_clients_are_told_input_cannot_be_relayed() {
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend().await;
+    let client = connect_at(
+        &base,
+        "/mcp/g",
+        group_token(&state, &base, &user_id, "client"),
+    )
+    .await;
+
+    let result = client
+        .call_tool(CallToolRequestParams::new("mock__ask"))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let text = result.content[0].as_text().unwrap().text.clone();
+    assert!(text.contains("2026-07-28"), "{text}");
+
+    let _ = client.cancel().await;
+}
