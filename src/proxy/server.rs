@@ -380,6 +380,7 @@ impl HubProxy {
     fn relay_input_request(
         &self,
         mut input_required: InputRequiredResult,
+        namespace: &str,
         tool: &str,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
@@ -402,6 +403,9 @@ impl HubProxy {
             return Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into());
         }
 
+        if let Some(requests) = input_required.input_requests.as_mut() {
+            attribute_to_backend(namespace, requests);
+        }
         let user_id = Self::authed(context)?.user_id;
         let payload = input_required.request_state.unwrap_or_default();
         input_required.request_state = Some(self.state.request_state.seal_with(
@@ -488,6 +492,31 @@ impl HubProxy {
     }
 }
 
+/// Name the backend that asked, on every elicitation the hub relays.
+///
+/// A client renders an elicitation as a question to the human, and through an
+/// aggregating proxy that question arrives with no indication of which of a
+/// user's servers asked it — "enter your password" reads as though the hub or
+/// the assistant asked. Prefixing the message with the asking server's namespace
+/// puts the true source first, in the same name the tools carry.
+///
+/// It is a label, not a proof: a backend may write anything, including something
+/// that looks like another server's label. What it cannot do is remove the label
+/// the hub puts ahead of its own text.
+fn attribute_to_backend(namespace: &str, requests: &mut rmcp::model::InputRequests) {
+    for request in requests.values_mut() {
+        let rmcp::model::InputRequest::Elicitation(elicit) = request else {
+            continue;
+        };
+        let message = match &mut elicit.params {
+            rmcp::model::ElicitRequestParams::FormElicitationParams { message, .. } => message,
+            rmcp::model::ElicitRequestParams::UrlElicitationParams { message, .. } => message,
+            _ => continue,
+        };
+        *message = format!("[{namespace}] {message}");
+    }
+}
+
 /// A call still in flight, able to outlive the request that started it.
 type PendingCall<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>>;
 
@@ -567,8 +596,10 @@ async fn run_promoted(
             Ok(BackendCall::InputRequired(input_required)) => input_required,
         };
 
+        let mut requests = input_required.input_requests.unwrap_or_default();
+        attribute_to_backend(&call.namespace, &mut requests);
         let mut responses = rmcp::model::InputResponses::new();
-        for (key, request) in input_required.input_requests.unwrap_or_default() {
+        for (key, request) in requests {
             let answer = task.request_input(key.clone(), request).await?;
             responses.insert(key, answer);
         }
@@ -1015,7 +1046,7 @@ impl ServerHandler for HubProxy {
                     tool = %request.name,
                     "backend asked the caller for input"
                 );
-                return self.relay_input_request(input_required, &request.name, &context);
+                return self.relay_input_request(input_required, ns, &request.name, &context);
             }
             Ok(Ok(BackendCall::Complete(result))) => {
                 record(if result.is_error == Some(true) {

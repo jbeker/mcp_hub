@@ -88,6 +88,13 @@ opens the handle, hands the backend back its own state along with the client's
 `inputResponses`, and the backend finishes. A handle that does not open — forged,
 or minted for another user or tool — is refused rather than guessed at.
 
+Every relayed elicitation names the server that asked it, prefixed with the same
+namespace its tools carry. Through an aggregating proxy an unattributed "enter
+your password" reads as though the hub or the assistant asked; the prefix puts
+the true source first. It is a label, not a proof — a backend can write anything,
+including text that imitates another server's label — but it cannot remove the
+label the hub puts ahead of its own words.
+
 Two deliberate limits:
 
 - **Only tool calls.** `resources/read` and `prompts/get` can carry input

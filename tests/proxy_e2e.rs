@@ -2705,6 +2705,16 @@ async fn backend_input_requests_reach_the_caller() {
     };
     let requests = asked.input_requests.expect("input requests");
     assert!(requests.contains_key("who"), "{requests:?}");
+    // The question names the server that asked it: through a proxy, an
+    // unattributed "please enter X" reads as though the hub asked.
+    let rmcp::model::InputRequest::Elicitation(elicit) = &requests["who"] else {
+        panic!("expected an elicitation: {requests:?}");
+    };
+    let rmcp::model::ElicitRequestParams::FormElicitationParams { message, .. } = &elicit.params
+    else {
+        panic!("expected a form elicitation");
+    };
+    assert_eq!(message, "[mock] Who should I greet?");
     let sealed = asked.request_state.expect("hub request state");
     // The hub seals its own handle rather than passing the backend's through.
     assert_ne!(sealed, "mock-round-1");
@@ -3139,6 +3149,92 @@ async fn task_ceiling_stops_promotion() {
         panic!("expected an inline result at the ceiling, got {second:?}");
     };
     assert_eq!(result.content[0].as_text().unwrap().text, "slept");
+
+    let _ = client.cancel().await;
+}
+
+/// A backend that asks for input *after* its call was promoted is served
+/// through the task: the question shows up on `tasks/get`, attributed to the
+/// server that asked, and `tasks/update` answers it.
+#[tokio::test]
+async fn promoted_calls_ask_through_the_task() {
+    let limits = Limits {
+        task_promote_secs: 1,
+        ..Limits::default()
+    };
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend_limits(limits).await;
+    let client = connect_task_client(&base, group_token(&state, &base, &user_id, "client")).await;
+
+    let mut params = CallToolRequestParams::new("mock__ask");
+    params.arguments = args(serde_json::json!({"ms": 1500}));
+    let response = client.call_tool_once(params).await.unwrap();
+    let rmcp::model::CallToolResponse::Task(handle) = response else {
+        panic!("expected a task handle, got {response:?}");
+    };
+    let task_id = handle.task.task_id.clone();
+
+    // Wait for the question to surface on the task.
+    let mut asked = None;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let got = client
+            .peer()
+            .get_task(rmcp::model::GetTaskParams::new(task_id.clone()))
+            .await
+            .unwrap();
+        if let rmcp::model::TaskPayload::InputRequired { input_requests } = got.task.payload {
+            asked = Some(input_requests);
+            break;
+        }
+    }
+    let asked = asked.expect("the task should report the backend's question");
+    let rmcp::model::InputRequest::Elicitation(elicit) = &asked["who"] else {
+        panic!("expected an elicitation: {asked:?}");
+    };
+    let rmcp::model::ElicitRequestParams::FormElicitationParams { message, .. } = &elicit.params
+    else {
+        panic!("expected a form elicitation");
+    };
+    assert_eq!(message, "[mock] Who should I greet?");
+
+    // Answer it through tasks/update, and the call finishes.
+    let mut responses = rmcp::model::InputResponses::new();
+    responses.insert(
+        "who".to_string(),
+        serde_json::json!({"action": "accept", "content": {"name": "alice"}}),
+    );
+    client
+        .peer()
+        .update_task(rmcp::model::UpdateTaskParams::new(
+            task_id.clone(),
+            responses,
+        ))
+        .await
+        .unwrap();
+
+    let mut settled = None;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let got = client
+            .peer()
+            .get_task(rmcp::model::GetTaskParams::new(task_id.clone()))
+            .await
+            .unwrap();
+        if got.task.task.status == rmcp::model::TaskStatus::Completed {
+            settled = Some(got);
+            break;
+        }
+    }
+    let settled = settled.expect("task should complete once answered");
+    let rmcp::model::TaskPayload::Completed { result } = settled.task.payload else {
+        panic!("expected a completed payload");
+    };
+    let result: rmcp::model::CallToolResult = serde_json::from_value(result.into()).unwrap();
+    assert!(result.content[0]
+        .as_text()
+        .unwrap()
+        .text
+        .starts_with("hello alice"));
 
     let _ = client.cancel().await;
 }

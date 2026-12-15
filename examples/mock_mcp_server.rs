@@ -118,7 +118,9 @@ impl Mock {
 
     /// Listed through the router so it appears in `tools/list`; the call itself
     /// is intercepted in `call_tool` above, which is where MRTR lives.
-    #[tool(description = "Ask the caller who to greet, then greet them (tests MRTR relay)")]
+    #[tool(
+        description = "Ask the caller who to greet, then greet them (tests MRTR relay). Optional `ms` delays the question."
+    )]
     async fn ask(&self) -> Result<CallToolResult, McpError> {
         Ok(CallToolResult::success(vec![ContentBlock::text(
             "unreachable",
@@ -143,6 +145,16 @@ impl ServerHandler for Mock {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         if request.name == "ask" {
+            // An optional delay before asking, so a test can have the call
+            // promoted to a task before the question arrives.
+            if let Some(ms) = request
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("ms"))
+                .and_then(|v| v.as_u64())
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
             return Ok(
                 match request.input_responses.as_ref().and_then(|r| r.get("who")) {
                     // Round two: the client answered, so finish with what it said.
