@@ -80,6 +80,14 @@ pub struct AppState {
     /// Routes backend `notifications/progress` back to the client whose call
     /// started them (see [`crate::proxy::progress`]).
     pub progress: crate::proxy::progress::Progress,
+    /// Tool calls the hub turned into tasks (SEP-2663) because they outran the
+    /// promotion deadline, keyed by task id. In-memory, like sessions: a hub
+    /// restart loses in-flight tasks, whose work is gone with it anyway.
+    pub tasks: Arc<rmcp::task_manager::TaskManager>,
+    /// Which account each live task belongs to. The task manager has no notion
+    /// of users, so the hub keeps the mapping and refuses `tasks/get` for a task
+    /// the caller did not create — a task id is a bearer handle otherwise.
+    pub task_owners: Arc<Mutex<HashMap<String, String>>>,
     /// Seals the `requestState` the hub hands a client when a backend asks for
     /// input mid-call (MRTR, SEP-2322), so the retry can be matched back to the
     /// backend round it belongs to without the hub keeping that state itself.
@@ -167,6 +175,8 @@ impl AppState {
             backend_slots,
             backend_pool: Arc::new(crate::proxy::pool::BackendPool::default()),
             progress: crate::proxy::progress::Progress::default(),
+            tasks: Arc::new(rmcp::task_manager::TaskManager::new()),
+            task_owners: Arc::new(Mutex::new(HashMap::new())),
             request_state: Arc::new(rmcp::model::RequestStateCodec::try_new(
                 derive_request_state_key(&config.master_key).to_vec(),
             )?),
@@ -217,6 +227,24 @@ impl AppState {
     /// Drop a subscription (its `listen` request ended).
     pub fn unregister_subscriber(&self, key: uuid::Uuid) {
         self.subscribers.lock().unwrap().remove(&key);
+    }
+
+    /// Record which account a newly created task belongs to, pruning any
+    /// mappings whose task the manager has already expired.
+    pub fn register_task_owner(&self, task_id: &str, user_id: &str) {
+        let mut owners = self.task_owners.lock().unwrap();
+        owners.retain(|id, _| self.tasks.get_task(id).is_ok());
+        owners.insert(task_id.to_string(), user_id.to_string());
+    }
+
+    /// Whether `user_id` created `task_id`. A task the hub no longer knows is
+    /// not owned by anyone, which reads the same as "unknown task" to a caller.
+    pub fn owns_task(&self, task_id: &str, user_id: &str) -> bool {
+        self.task_owners
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .is_some_and(|owner| owner == user_id)
     }
 
     /// Push `notifications/tools/list_changed` to every live session belonging to

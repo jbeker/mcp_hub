@@ -1034,12 +1034,17 @@ async fn self_service_client_tools_reject_personal_access_tokens() {
 /// Create a user with the mock stdio backend under namespace "mock", in a
 /// connector group with slug "g"; returns (base, state, user_id, instance_id).
 async fn hub_with_mock_backend() -> (String, AppState, String, String) {
+    hub_with_mock_backend_limits(Limits::default()).await
+}
+
+/// As [`hub_with_mock_backend`], with caller-chosen limits.
+async fn hub_with_mock_backend_limits(limits: Limits) -> (String, AppState, String, String) {
     let exe = mock_server_path();
     assert!(
         std::path::Path::new(&exe).exists(),
         "build the mock example first"
     );
-    let (base, state) = spawn_hub().await;
+    let (base, state) = spawn_hub_with_limits(limits).await;
     let user = users::create(&state.db, "u1", "alice", "Alice", false)
         .await
         .unwrap();
@@ -2782,6 +2787,208 @@ async fn legacy_clients_are_told_input_cannot_be_relayed() {
     assert_eq!(result.is_error, Some(true));
     let text = result.content[0].as_text().unwrap().text.clone();
     assert!(text.contains("2026-07-28"), "{text}");
+
+    let _ = client.cancel().await;
+}
+
+/// A client that declares the tasks extension, so the hub may hand it a task.
+#[derive(Clone)]
+struct TaskClient;
+
+impl rmcp::ClientHandler for TaskClient {
+    fn get_info(&self) -> rmcp::model::ClientConfig {
+        let mut info = rmcp::model::ClientConfig::default();
+        info.capabilities = rmcp::model::ClientCapabilities::builder()
+            .enable_tasks()
+            .build();
+        info
+    }
+}
+
+/// Connect a task-capable stateless client to a group endpoint.
+async fn connect_task_client(base: &str, token: String) -> RunningService<RoleClient, TaskClient> {
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp/g")).auth_header(token);
+    rmcp::service::serve_client_with_lifecycle(
+        TaskClient,
+        StreamableHttpClientTransport::from_config(config),
+        rmcp::service::ClientLifecycleMode::Discover {
+            preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .expect("task-capable client should connect")
+}
+
+/// A call that outruns the promotion deadline comes back as a task handle, keeps
+/// running, and the caller polls it to the real result.
+#[tokio::test]
+async fn slow_calls_are_promoted_to_tasks() {
+    let limits = Limits {
+        task_promote_secs: 1,
+        ..Limits::default()
+    };
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend_limits(limits).await;
+    let client = connect_task_client(&base, group_token(&state, &base, &user_id, "client")).await;
+
+    let mut params = CallToolRequestParams::new("mock__sleep");
+    params.arguments = args(serde_json::json!({"ms": 2500}));
+    let response = client.call_tool_once(params).await.unwrap();
+    let rmcp::model::CallToolResponse::Task(handle) = response else {
+        panic!("expected a task handle, got {response:?}");
+    };
+    let task_id = handle.task.task_id.clone();
+    assert_eq!(handle.task.status, rmcp::model::TaskStatus::Working);
+
+    // Poll until it settles, the way a client would.
+    let mut settled = None;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let got = client
+            .peer()
+            .get_task(rmcp::model::GetTaskParams::new(task_id.clone()))
+            .await
+            .unwrap();
+        if got.task.task.status != rmcp::model::TaskStatus::Working {
+            settled = Some(got);
+            break;
+        }
+    }
+    let settled = settled.expect("task should settle");
+    assert_eq!(settled.task.task.status, rmcp::model::TaskStatus::Completed);
+    let rmcp::model::TaskPayload::Completed { result } = settled.task.payload else {
+        panic!(
+            "expected a completed payload, got {:?}",
+            settled.task.payload
+        );
+    };
+    let result: rmcp::model::CallToolResult = serde_json::from_value(result.into()).unwrap();
+    assert_eq!(result.content[0].as_text().unwrap().text, "slept");
+
+    let _ = client.cancel().await;
+}
+
+/// A task belongs to the account that created it: another user holding the id
+/// gets the same answer as for a task that never existed.
+#[tokio::test]
+async fn tasks_are_scoped_to_their_owner() {
+    let limits = Limits {
+        task_promote_secs: 1,
+        ..Limits::default()
+    };
+    let (base, state, user_id, inst_id) = hub_with_mock_backend_limits(limits).await;
+    let client = connect_task_client(&base, group_token(&state, &base, &user_id, "client")).await;
+
+    let mut params = CallToolRequestParams::new("mock__sleep");
+    params.arguments = args(serde_json::json!({"ms": 3000}));
+    let response = client.call_tool_once(params).await.unwrap();
+    let rmcp::model::CallToolResponse::Task(handle) = response else {
+        panic!("expected a task handle");
+    };
+
+    // A second account with its own group of the same backend.
+    let other = users::create(&state.db, "u2", "bob", "Bob", false)
+        .await
+        .unwrap();
+    let other_inst = instances::create(
+        &state.db,
+        &other.id,
+        None,
+        Some(&mock_def()),
+        "mock",
+        "Mock",
+    )
+    .await
+    .unwrap();
+    let _ = inst_id;
+    make_group(&state, &other.id, "g", &[other_inst.id]).await;
+    let intruder =
+        connect_task_client(&base, group_token(&state, &base, &other.id, "client")).await;
+
+    let peeked = intruder
+        .peer()
+        .get_task(rmcp::model::GetTaskParams::new(handle.task.task_id.clone()))
+        .await;
+    assert!(peeked.is_err(), "another account must not read the task");
+    // The owner still can.
+    assert!(client
+        .peer()
+        .get_task(rmcp::model::GetTaskParams::new(handle.task.task_id))
+        .await
+        .is_ok());
+
+    let _ = intruder.cancel().await;
+    let _ = client.cancel().await;
+}
+
+/// A caller that never declared the tasks extension waits for its call as
+/// before, promotion deadline or not.
+#[tokio::test]
+async fn clients_without_tasks_are_not_promoted() {
+    let limits = Limits {
+        task_promote_secs: 1,
+        ..Limits::default()
+    };
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend_limits(limits).await;
+    let client = connect_stateless(
+        &base,
+        "/mcp/g",
+        group_token(&state, &base, &user_id, "client"),
+    )
+    .await;
+
+    let mut params = CallToolRequestParams::new("mock__sleep");
+    params.arguments = args(serde_json::json!({"ms": 1500}));
+    let result = client.call_tool(params).await.unwrap();
+    assert_eq!(result.content[0].as_text().unwrap().text, "slept");
+
+    let _ = client.cancel().await;
+}
+
+/// Management calls go through the same promotion race, so a quick one must
+/// still answer inline rather than coming back as a task to poll.
+#[tokio::test]
+async fn fast_management_calls_answer_inline() {
+    let limits = Limits {
+        task_promote_secs: 1,
+        ..Limits::default()
+    };
+    let (base, state) = spawn_hub_with_limits(limits).await;
+    let user = users::create(&state.db, "u1", "alice", "Alice", true)
+        .await
+        .unwrap();
+    let token = state
+        .signer
+        .issue_access_token(
+            &user.id,
+            "client",
+            &format!("{base}/mcp"),
+            "mcp",
+            true,
+            3600,
+        )
+        .unwrap()
+        .0;
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(token);
+    let client = rmcp::service::serve_client_with_lifecycle(
+        TaskClient,
+        StreamableHttpClientTransport::from_config(config),
+        rmcp::service::ClientLifecycleMode::Discover {
+            preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .unwrap();
+
+    let response = client
+        .call_tool_once(CallToolRequestParams::new("hub__whoami"))
+        .await
+        .unwrap();
+    let rmcp::model::CallToolResponse::Complete(result) = response else {
+        panic!("a fast management call must not become a task: {response:?}");
+    };
+    assert!(result.content[0].as_text().unwrap().text.contains("alice"));
 
     let _ = client.cancel().await;
 }

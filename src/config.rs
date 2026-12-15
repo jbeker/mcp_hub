@@ -134,6 +134,17 @@ pub struct Limits {
     /// (`HUB_MAX_RESPONSE_MB`); 0 = uncapped. Bounds memory blow-up from a
     /// backend returning a huge payload.
     pub max_response_mb: u64,
+    /// How long a tool call runs before the hub hands it back as a task
+    /// (`HUB_TASK_PROMOTE_SECS`); 0 = never promote. Only applies to callers
+    /// that declared the tasks extension — anyone else waits as before, up to
+    /// `backend_call_timeout_secs`. Set below the client's own call timeout
+    /// (240s on claude.ai) so a long call becomes pollable before the client
+    /// gives up on it.
+    pub task_promote_secs: u64,
+    /// How long a promoted task is retained, running or finished
+    /// (`HUB_TASK_TTL_SECS`). A task still running at expiry is marked failed,
+    /// so this is also the ceiling on a promoted call.
+    pub task_ttl_secs: u64,
 }
 
 impl Default for Limits {
@@ -147,6 +158,8 @@ impl Default for Limits {
             backend_list_timeout_secs: 10,
             bind_budget_secs: 5,
             max_response_mb: 0,
+            task_promote_secs: 30,
+            task_ttl_secs: 1800,
         }
     }
 }
@@ -211,6 +224,12 @@ impl Config {
         }
         if let Some(v) = opt_parse("HUB_MAX_RESPONSE_MB")? {
             limits.max_response_mb = v;
+        }
+        if let Some(v) = opt_parse("HUB_TASK_PROMOTE_SECS")? {
+            limits.task_promote_secs = v;
+        }
+        if let Some(v) = opt_parse("HUB_TASK_TTL_SECS")? {
+            limits.task_ttl_secs = v;
         }
 
         // A value of 0 means "leave this limit untouched", same as unset.

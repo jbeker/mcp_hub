@@ -91,12 +91,20 @@ All configuration is via environment variables:
 | `HUB_BACKEND_LIST_TIMEOUT_SECS` | no | `10` | Wall-clock cap on one backend's tools/resources/prompts list call; a hung backend is skipped from the aggregate. `0` = unbounded. |
 | `HUB_BIND_BUDGET_SECS` | no | `5` | How long a bind waits for backends before answering with whatever is ready; late backends keep connecting and announce via `tools/list_changed`. `0` = wait for all. |
 | `HUB_MAX_RESPONSE_MB` | no | `0` (uncapped) | Cap on a single backend response's serialized size. |
+| `HUB_TASK_PROMOTE_SECS` | no | `30` | A tool call still running after this long is handed back as a **task** the client polls, so it can outlive the client's own call timeout (240s on claude.ai). Only for clients that support the tasks extension; everyone else waits as before. `0` disables promotion. |
+| `HUB_TASK_TTL_SECS` | no | `1800` | How long a promoted task is retained, running or finished. A task still running at expiry is marked failed, so this is the ceiling on a promoted call. |
 
 ## Connecting a client
 
 Backend tools are served on **connector group** endpoints. Create a group on the
 dashboard (or with `hub__create_group`), tick its member servers, and point your
 MCP client at the group's URL, e.g. `https://hub.example.com/mcp/monitoring`.
+The hub speaks two protocol revisions. A client that sends `initialize` gets
+**2025-11-25** and a session; one that calls `server/discover` gets
+**2026-07-28**, served statelessly — there it subscribes with
+`subscriptions/listen` instead of holding a session open, and a long tool call
+can come back as a task to poll (see `HUB_TASK_PROMOTE_SECS`).
+
 The client discovers the authorization server (RFC 9728 / RFC 8414), identifies
 itself — either with a Client ID Metadata Document, an HTTPS URL the hub fetches
 and validates, or by registering dynamically (RFC 7591) — and runs the OAuth

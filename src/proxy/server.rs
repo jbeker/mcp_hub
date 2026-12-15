@@ -6,11 +6,12 @@
 //! a reconnecting client reuses warm backends instead of cold-starting them.
 
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    GetPromptRequestParams, GetPromptResponse, Icon, Implementation, InputRequiredResult,
-    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-    SealOptions, ServerCapabilities, ServerConfig, SubscriptionFilter,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
+    ContentBlock, GetPromptRequestParams, GetPromptResponse, GetTaskParams, GetTaskResult, Icon,
+    Implementation, InputRequiredResult, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, SealOptions, ServerCapabilities, ServerConfig,
+    SubscriptionFilter, UpdateTaskParams,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -169,6 +170,102 @@ impl HubProxy {
             }
         }
         Ok(authed)
+    }
+
+    /// Race a tool call against the promotion deadline. A caller that cannot
+    /// poll for a task, or a hub with promotion switched off, just waits for the
+    /// call under the usual timeout.
+    fn supports_tasks(context: &RequestContext<RoleServer>) -> bool {
+        context
+            .meta
+            .client_capabilities()
+            .or_else(|| {
+                context
+                    .peer
+                    .peer_info()
+                    .as_deref()
+                    .map(|info| info.capabilities.clone())
+            })
+            .is_some_and(|caps| caps.supports_tasks())
+    }
+
+    async fn race_promotion<T: Send + 'static>(
+        &self,
+        call: impl std::future::Future<Output = T> + Send + 'static,
+        context: &RequestContext<RoleServer>,
+        label: &str,
+    ) -> Promotion<T> {
+        let deadline = self.state.config.limits.task_promote_secs;
+        if deadline == 0 || !Self::supports_tasks(context) {
+            return Promotion::Finished(self.with_call_timeout(label, call).await);
+        }
+        let mut call: PendingCall<T> = Box::pin(call);
+        tokio::select! {
+            biased;
+            outcome = &mut call => Promotion::Finished(Ok(outcome)),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(deadline)) => {
+                Promotion::Promoted(call)
+            }
+        }
+    }
+
+    /// Hand a still-running call to the task manager and answer with its handle.
+    /// From here the call no longer belongs to any request: it runs to its own
+    /// end, or until the task TTL expires, and the caller polls `tasks/get`.
+    async fn promote(
+        &self,
+        call: PendingCall<anyhow::Result<BackendCall>>,
+        promoted: PromotedCall,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let state = self.state.clone();
+        let status = format!("{} is still running", promoted.tool);
+        self.promote_future(
+            move |task_context| Box::pin(run_promoted(state, promoted, call, task_context)),
+            status,
+            context,
+        )
+        .await
+    }
+
+    /// Register a task for work already under way and answer with its handle.
+    /// The task is observable through `tasks/get` before this returns, as the
+    /// extension requires, and is recorded against the calling account.
+    async fn promote_future<F>(
+        &self,
+        make_future: F,
+        status_message: String,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError>
+    where
+        F: FnOnce(rmcp::task_manager::TaskContext) -> rmcp::task_manager::TaskFuture,
+    {
+        let user_id = Self::authed(context)?.user_id;
+        let options = rmcp::task_manager::TaskOptions::new()
+            .with_ttl_ms(self.state.config.limits.task_ttl_secs * 1000)
+            .with_poll_interval_ms(rmcp::task_manager::DEFAULT_POLL_INTERVAL_MS)
+            .with_status_message(status_message);
+        let task = self.state.tasks.spawn(options, make_future);
+        self.state.register_task_owner(&task.task_id, &user_id);
+        tracing::info!(
+            task_id = %task.task_id,
+            "call outran the promotion deadline; handed back as a task"
+        );
+        Ok(CallToolResponse::Task(rmcp::model::CreateTaskResult::new(
+            task,
+        )))
+    }
+
+    /// Reject a task the caller does not own, with the same error the task
+    /// manager gives for one that never existed.
+    fn require_task_owner(&self, task_id: &str, user_id: &str) -> Result<(), McpError> {
+        if self.state.owns_task(task_id, user_id) {
+            return Ok(());
+        }
+        Err(McpError::invalid_params(
+            format!("unknown task: {task_id}"),
+            None,
+        ))
     }
 
     /// What a multi round-trip call's state is bound to: the account and the
@@ -333,24 +430,146 @@ impl HubProxy {
     /// `HUB_MAX_RESPONSE_MB` (0 = uncapped), bounding memory blow-up from a
     /// backend returning an enormous payload.
     fn check_response_size<T: serde::Serialize>(&self, value: &T) -> Result<(), McpError> {
-        let mb = self.state.config.limits.max_response_mb;
-        if mb == 0 {
-            return Ok(());
-        }
-        let cap = mb as usize * 1024 * 1024;
-        if let Ok(bytes) = serde_json::to_vec(value) {
-            if bytes.len() > cap {
-                return Err(McpError::internal_error(
-                    format!(
-                        "backend response of {} bytes exceeds the {mb} MB limit",
-                        bytes.len()
-                    ),
-                    None,
-                ));
-            }
-        }
-        Ok(())
+        check_size(&self.state, value)
     }
+}
+
+/// A call still in flight, able to outlive the request that started it.
+type PendingCall<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>>;
+
+/// Outcome of racing a tool call against the promotion deadline.
+enum Promotion<T> {
+    /// The call answered in time; this is what it answered.
+    Finished(Result<T, McpError>),
+    /// The call is still running and the caller can poll for it.
+    Promoted(PendingCall<T>),
+}
+
+/// Everything a promoted call needs once its originating request is gone:
+/// the backend to keep talking to (and to retry against, if it asks for input
+/// mid-flight) and the labels its metrics are recorded under.
+struct PromotedCall {
+    backend: Arc<Backend>,
+    tool: String,
+    arguments: Option<serde_json::Map<String, serde_json::Value>>,
+    user: String,
+    namespace: String,
+    started: std::time::Instant,
+}
+
+/// Run a promoted call to its end inside the task that now owns it.
+///
+/// A backend that asks for input mid-call is served here rather than through
+/// the stateless `requestState` dance: the task holds the round's state, so each
+/// request is surfaced through `tasks/get` and answered through `tasks/update`.
+async fn run_promoted(
+    state: AppState,
+    call: PromotedCall,
+    first: PendingCall<anyhow::Result<BackendCall>>,
+    task: rmcp::task_manager::TaskContext,
+) -> Result<CallToolResult, rmcp::task_manager::TaskExit> {
+    let mut outcome = first.await;
+    loop {
+        let input_required = match outcome {
+            Err(e) => {
+                state.metrics.record_call(
+                    &call.user,
+                    &call.namespace,
+                    &call.tool,
+                    call.started.elapsed(),
+                    Some(crate::metrics::ErrorKind::Error),
+                );
+                tracing::warn!(
+                    namespace = %call.namespace,
+                    tool = %call.tool,
+                    task_id = %task.task_id(),
+                    error = %format!("{e:#}"),
+                    "promoted tool call failed"
+                );
+                return Err(McpError::internal_error(format!("{e:#}"), None).into());
+            }
+            Ok(BackendCall::Complete(result)) => {
+                state.metrics.record_call(
+                    &call.user,
+                    &call.namespace,
+                    &call.tool,
+                    call.started.elapsed(),
+                    (result.is_error == Some(true)).then_some(crate::metrics::ErrorKind::ToolError),
+                );
+                check_size(&state, &result)?;
+                tracing::debug!(
+                    namespace = %call.namespace,
+                    tool = %call.tool,
+                    task_id = %task.task_id(),
+                    elapsed_ms = call.started.elapsed().as_millis() as u64,
+                    "promoted tool call done"
+                );
+                return Ok(result);
+            }
+            Ok(BackendCall::InputRequired(input_required)) => input_required,
+        };
+
+        let mut responses = rmcp::model::InputResponses::new();
+        for (key, request) in input_required.input_requests.unwrap_or_default() {
+            let answer = task.request_input(key.clone(), request).await?;
+            responses.insert(key, answer);
+        }
+        outcome = call
+            .backend
+            .call_tool(
+                call.tool.clone(),
+                call.arguments.clone(),
+                None,
+                None,
+                Some(CallRound {
+                    input_responses: responses,
+                    request_state: input_required.request_state,
+                }),
+            )
+            .await;
+    }
+}
+
+/// Finish a promoted management call inside the task that now owns it.
+async fn run_promoted_management(
+    state: AppState,
+    user: String,
+    op: String,
+    started: std::time::Instant,
+    dispatch: PendingCall<Result<CallToolResult, McpError>>,
+) -> Result<CallToolResult, rmcp::task_manager::TaskExit> {
+    let result = dispatch.await;
+    let kind = match &result {
+        Err(_) => Some(crate::metrics::ErrorKind::Error),
+        Ok(r) if r.is_error == Some(true) => Some(crate::metrics::ErrorKind::ToolError),
+        Ok(_) => None,
+    };
+    state
+        .metrics
+        .record_call(&user, "hub", &op, started.elapsed(), kind);
+    result.map_err(Into::into)
+}
+
+/// The size cap as a free function, so a promoted call can apply it from inside
+/// its task, where there is no handler left to borrow.
+fn check_size<T: serde::Serialize>(state: &AppState, value: &T) -> Result<(), McpError> {
+    let mb = state.config.limits.max_response_mb;
+    if mb == 0 {
+        return Ok(());
+    }
+    let cap = mb as usize * 1024 * 1024;
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        if bytes.len() > cap {
+            return Err(McpError::internal_error(
+                format!(
+                    "backend response of {} bytes exceeds the {mb} MB limit",
+                    bytes.len()
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl ServerHandler for HubProxy {
@@ -387,6 +606,47 @@ impl ServerHandler for HubProxy {
         Ok(())
     }
 
+    /// `tasks/get` — report a promoted call's progress. A task the caller did
+    /// not create reads as unknown: the id alone must not be enough to watch
+    /// someone else's call.
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        let user_id = self.bind(&context).await?.user_id;
+        self.require_task_owner(&request.task_id, &user_id)?;
+        Ok(GetTaskResult::new(
+            self.state.tasks.get_task(&request.task_id)?,
+        ))
+    }
+
+    /// `tasks/update` — deliver the answers to whatever the task asked for
+    /// mid-flight (a backend's elicitation, relayed through the task).
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let user_id = self.bind(&context).await?.user_id;
+        self.require_task_owner(&request.task_id, &user_id)?;
+        self.state
+            .tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    /// `tasks/cancel` — ask a promoted call to stop. Cooperative: the call is
+    /// told, and settles itself.
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let user_id = self.bind(&context).await?.user_id;
+        self.require_task_owner(&request.task_id, &user_id)?;
+        self.state.tasks.cancel_task(&request.task_id)
+    }
+
     fn get_info(&self) -> ServerConfig {
         // Implementation / Icon are #[non_exhaustive], so build from
         // constructors + public-field assignment rather than a struct literal.
@@ -409,6 +669,10 @@ impl ServerHandler for HubProxy {
             .enable_resources_list_changed()
             .enable_prompts()
             .enable_prompts_list_changed()
+            // A tool call that outruns the promotion deadline is handed back as
+            // a task the client polls, so it can outlive the client's own call
+            // timeout (see `call_tool`).
+            .enable_tasks()
             .build();
         info.server_info = server_info;
         info.instructions = Some(
@@ -503,28 +767,63 @@ impl ServerHandler for HubProxy {
                     let bound = guard.as_ref().expect("bound after bind");
                     (bound.user_id.clone(), bound.handle.clone(), bound.admin)
                 };
-                // The calling client + origin come from the live request token (a
-                // client may only manage its own connection label), not bound state.
-                let caller = management::Caller {
-                    user_id: &user_id,
-                    handle: &handle,
-                    admin,
-                    client_id: authed.client_id.as_deref(),
-                    request: &authed.request,
-                };
                 let op = request.name.strip_prefix("hub__").unwrap_or_default();
                 let t0 = std::time::Instant::now();
-                let result =
-                    management::dispatch(&self.state, &caller, op, request.arguments).await;
+                let user = if handle.is_empty() {
+                    user_id.clone()
+                } else {
+                    handle.clone()
+                };
+
+                // Owned, so a management call that runs long — a git-sourced
+                // server's rebuild, in practice — can be handed to a task and
+                // finish after the request that asked for it. The calling client
+                // and origin come from the live request token (a client may only
+                // manage its own connection label), not from bound state.
+                let dispatch = {
+                    let state = self.state.clone();
+                    let op = op.to_string();
+                    let arguments = request.arguments;
+                    let (user_id, handle) = (user_id.clone(), handle.clone());
+                    let client_id = authed.client_id.clone();
+                    let request_info = authed.request.clone();
+                    async move {
+                        let caller = management::Caller {
+                            user_id: &user_id,
+                            handle: &handle,
+                            admin,
+                            client_id: client_id.as_deref(),
+                            request: &request_info,
+                        };
+                        management::dispatch(&state, &caller, &op, arguments).await
+                    }
+                };
+
+                let result = match self.race_promotion(dispatch, &context, &request.name).await {
+                    Promotion::Finished(outcome) => outcome?,
+                    Promotion::Promoted(dispatch) => {
+                        let state = self.state.clone();
+                        let status = format!("hub__{op} is still running");
+                        let (user, op) = (user.clone(), op.to_string());
+                        return self
+                            .promote_future(
+                                move |_task| {
+                                    Box::pin(run_promoted_management(state, user, op, t0, dispatch))
+                                },
+                                status,
+                                &context,
+                            )
+                            .await;
+                    }
+                };
                 let kind = match &result {
                     Err(_) => Some(crate::metrics::ErrorKind::Error),
                     Ok(r) if r.is_error == Some(true) => Some(crate::metrics::ErrorKind::ToolError),
                     Ok(_) => None,
                 };
-                let user = if handle.is_empty() { &user_id } else { &handle };
                 self.state
                     .metrics
-                    .record_call(user, "hub", op, t0.elapsed(), kind);
+                    .record_call(&user, "hub", op, t0.elapsed(), kind);
                 return result.map(CallToolResponse::from);
             }
             McpEndpoint::Group { group_id, .. } => {
@@ -586,19 +885,41 @@ impl ServerHandler for HubProxy {
         // echoes the hub's own sealed state, which carries the backend's.
         let round = self.continuation(&request, &context)?;
 
+        // The call owns everything it needs, so it can be handed to the task
+        // manager mid-flight without being restarted.
+        let call = {
+            let backend = backend.clone();
+            let tool = original.to_string();
+            let arguments = request.arguments.clone();
+            async move {
+                backend
+                    .call_tool(tool, arguments, meta, progress_to, round)
+                    .await
+            }
+        };
+
         let t0 = std::time::Instant::now();
-        let outcome = self
-            .with_call_timeout(
-                &request.name,
-                backend.call_tool(
-                    original.to_string(),
-                    request.arguments,
-                    meta,
-                    progress_to,
-                    round,
-                ),
-            )
-            .await;
+        let outcome = match self.race_promotion(call, &context, &request.name).await {
+            Promotion::Finished(outcome) => outcome,
+            // Still running at the deadline, and the caller can poll: hand the
+            // call over to the task manager and answer with its handle.
+            Promotion::Promoted(call) => {
+                return self
+                    .promote(
+                        call,
+                        PromotedCall {
+                            backend: backend.clone(),
+                            tool: original.to_string(),
+                            arguments: request.arguments,
+                            user: user.clone(),
+                            namespace: ns.to_string(),
+                            started: t0,
+                        },
+                        &context,
+                    )
+                    .await;
+            }
+        };
         let elapsed = t0.elapsed();
         let record = |kind| {
             self.state

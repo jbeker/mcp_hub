@@ -137,13 +137,32 @@ Both lifecycles stay supported in parallel: Anthropic's connector docs still cit
 the 2025-03-26 / 06-18 / 11-25 authorization specs for the hosted client, and many
 backends speak only the older revision.
 
-## 5. Tasks extension (`io.modelcontextprotocol/tasks`)
+## 5. Tasks extension (`io.modelcontextprotocol/tasks`) — *done 2026-12-15*
 
-Beta, destined for core, supported by Claude Code 2.1.304+ for HTTP, stdio and
-claude.ai connector servers. It fits two existing hub problems: backend cold
-starts and git rebuilds that outrun the 240-second connector timeout, and
-long-running backend tools generally. `rmcp` 3.x ships a `task_manager` module,
-so the server side is mostly wiring. Follows item 4.
+The hub declares the extension and promotes long calls rather than making
+clients choose up front: a `tools/call` still running after
+`HUB_TASK_PROMOTE_SECS` (30s by default) is handed to rmcp's `TaskManager` and
+answered with its handle, and the call keeps running from there. Short calls are
+untouched, so nothing pays for the feature except the calls that need it.
+
+- **Both kinds of call promote.** A proxied backend call, and a management call
+  — which matters most for a git-sourced server's rebuild, the hub's longest
+  operation and one that currently has to finish inside the client's timeout.
+- **A promoted call keeps asking.** If a backend wants input mid-call, the task
+  surfaces it through `tasks/get` and takes the answer from `tasks/update`,
+  which is a better fit than item 3's sealed `requestState` — the task holds the
+  round's state server-side, so nothing needs sealing.
+- **Tasks belong to an account.** The task manager has no notion of users, so
+  the hub keys each task to its creator and answers `tasks/get` for anyone
+  else exactly as it would for a task that never existed. A task id is a bearer
+  handle otherwise.
+- **Only clients that declared the extension** are handed tasks; everyone else
+  waits for the call under `HUB_BACKEND_CALL_TIMEOUT_SECS` as before.
+
+Not done: a promoted call's progress notifications stop reaching the client,
+since the peer they were routed to dies with the request. Translating backend
+progress into the task's `statusMessage` would fix that and is the obvious next
+increment.
 
 ## 6. Decided against, or waiting
 
