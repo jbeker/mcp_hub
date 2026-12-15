@@ -6,15 +6,16 @@
 //! `MOCK_PREFIX` prefixes echo output (verifies per-instance config injection),
 //! `MOCK_INIT_DELAY_MS` stalls startup before serving `initialize` (connect
 //! timeout / bind budget tests), and `MOCK_LIST_DELAY_MS` stalls `tools/list`
-//! (list timeout tests).
+//! (list timeout tests). A `progress` tool emits progress notifications, for
+//! testing the hub's relay of them.
 
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResult, ListPromptsResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt, PromptMessage,
-    ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents, Role,
-    ServerCapabilities, ServerInfo,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+    Prompt, PromptMessage, ReadResourceRequestParams, ReadResourceResult, Resource,
+    ResourceContents, Role, ServerCapabilities, ServerInfo,
 };
 use rmcp::service::RequestContext;
 use rmcp::{
@@ -79,6 +80,24 @@ impl Mock {
     ) -> Result<CallToolResult, McpError> {
         tokio::time::sleep(std::time::Duration::from_millis(args.ms)).await;
         Ok(CallToolResult::success(vec![ContentBlock::text("slept")]))
+    }
+
+    #[tool(
+        description = "Emit two progress notifications before replying (used to test progress relay)"
+    )]
+    async fn progress(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(token) = context.meta.get_progress_token() {
+            for step in 1..=2u32 {
+                let note = ProgressNotificationParam::new(token.clone(), step as f64)
+                    .with_total(2.0)
+                    .with_message(format!("step {step}"));
+                let _ = context.peer.notify_progress(note).await;
+            }
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text("done")]))
     }
 
     #[tool(description = "Report this server process's PID (used to test backend pooling)")]

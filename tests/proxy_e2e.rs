@@ -2408,3 +2408,126 @@ async fn connecting_a_backend_refreshes_its_capabilities_snapshot() {
 
     let _ = client.cancel().await;
 }
+
+/// One recorded progress notification: token, progress, message.
+type SeenProgress = (String, f64, Option<String>);
+
+/// An MCP client that records the progress notifications it receives, so a test
+/// can assert the hub relayed a backend's progress onto its own token.
+#[derive(Clone)]
+struct ProgressRecorder {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<SeenProgress>>>,
+}
+
+impl rmcp::ClientHandler for ProgressRecorder {
+    async fn on_progress(
+        &self,
+        params: rmcp::model::ProgressNotificationParam,
+        _context: rmcp::service::NotificationContext<RoleClient>,
+    ) {
+        let token = match &params.progress_token.0 {
+            rmcp::model::NumberOrString::Number(n) => n.to_string(),
+            rmcp::model::NumberOrString::String(s) => s.to_string(),
+        };
+        self.seen
+            .lock()
+            .unwrap()
+            .push((token, params.progress, params.message.clone()));
+    }
+}
+
+/// A backend's `notifications/progress` reaches the calling client, carrying the
+/// client's *own* progress token rather than the hub-minted one it sent upstream.
+#[tokio::test]
+async fn backend_progress_is_relayed_to_the_caller() {
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend().await;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let config = StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp/g"))
+        .auth_header(group_token(&state, &base, &user_id, "client"));
+    let client = serve_client(
+        ProgressRecorder { seen: seen.clone() },
+        StreamableHttpClientTransport::from_config(config),
+    )
+    .await
+    .expect("MCP client should initialize through the proxy");
+
+    // rmcp numbers the progress token for its own request, so the token to
+    // expect back is the one it assigned, not one chosen here.
+    let mut params = CallToolRequestParams::new("mock__progress");
+    rmcp::model::RequestParamsMeta::set_progress_token(
+        &mut params,
+        rmcp::model::ProgressToken(rmcp::model::NumberOrString::String("ignored".into())),
+    );
+    let result = client.call_tool(params).await.unwrap();
+    assert_ne!(result.is_error, Some(true));
+
+    // The notifications race the response, so give them a moment to land.
+    for _ in 0..50 {
+        if seen.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let got = seen.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "expected two progress notifications: {got:?}");
+    // Both arrive on this client's own token — never the hub-internal routing
+    // key, and never the backend connection's token.
+    assert_eq!(got[0].0, got[1].0, "one token per call: {got:?}");
+    assert!(
+        !got[0].0.contains(':'),
+        "token must not be the hub's routing key: {got:?}"
+    );
+    assert_eq!(got[0].1, 1.0);
+    assert_eq!(got[1].1, 2.0);
+    assert_eq!(got[1].2.as_deref(), Some("step 2"));
+
+    let _ = client.cancel().await;
+}
+
+/// Aggregated lists come back in a stable order regardless of the order the
+/// pool happens to hold the backends in, so clients can cache them.
+#[tokio::test]
+async fn aggregated_tools_are_ordered_deterministically() {
+    let (base, state, user_id, inst_id) = hub_with_mock_backend().await;
+    // Namespaces chosen so pool order ("mock" first, created first) differs from
+    // sorted order ("alpha" before "mock").
+    let alpha = instances::create(
+        &state.db,
+        &user_id,
+        None,
+        Some(&mock_def()),
+        "alpha",
+        "Alpha",
+    )
+    .await
+    .unwrap();
+    // Extend the group the fixture already made rather than creating a second.
+    let g = mcp_hub::groups::find_by_slug(&state.db, &user_id, "g")
+        .await
+        .unwrap()
+        .unwrap();
+    mcp_hub::groups::set_members(&state.db, &user_id, &g.id, &[inst_id, alpha.id])
+        .await
+        .unwrap();
+
+    let client = connect_at(
+        &base,
+        "/mcp/g",
+        group_token(&state, &base, &user_id, "client"),
+    )
+    .await;
+    let names: Vec<String> = client
+        .list_all_tools()
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted, "tools must be sorted: {names:?}");
+    assert!(names.iter().any(|n| n.starts_with("alpha__")));
+    assert!(names.iter().any(|n| n.starts_with("mock__")));
+
+    let _ = client.cancel().await;
+}

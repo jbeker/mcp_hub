@@ -530,6 +530,7 @@ async fn spawn_one(
         config_file.as_deref(),
         state.config.child_limits,
         def.connect_timeout_or(state.config.limits.backend_connect_timeout_secs),
+        state.progress.clone(),
     )
     .await;
     let elapsed_ms = t0.elapsed().as_millis() as u64;

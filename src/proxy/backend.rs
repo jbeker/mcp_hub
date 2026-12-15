@@ -6,17 +6,19 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{anyhow, bail, Context, Result};
 use axum::http::{header, HeaderValue};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, GetPromptRequestParams, GetPromptResult, Prompt,
+    CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, GetPromptRequestParams,
+    GetPromptResult, Meta, ProgressNotificationParam, ProgressToken, Prompt,
     ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
-    Tool,
+    ServerResult, Tool,
 };
-use rmcp::service::{serve_client, RunningService};
+use rmcp::service::{serve_client, NotificationContext, Peer, PeerRequestOptions, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::RoleClient;
+use rmcp::{RoleClient, RoleServer};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::instances::ServerDef;
+use crate::proxy::progress::{self, Progress, ProgressGuard};
 
 /// A live connection to one backend MCP server.
 pub struct Backend {
@@ -24,7 +26,9 @@ pub struct Backend {
     pub instance_id: String,
     pub namespace: String,
     pub display_name: String,
-    peer: RunningService<RoleClient, ()>,
+    peer: RunningService<RoleClient, BackendClient>,
+    /// Where this backend's progress notifications are routed from.
+    progress: Progress,
     /// Released when the backend shuts down, freeing a global slot.
     _permit: OwnedSemaphorePermit,
 }
@@ -49,6 +53,7 @@ impl Backend {
         config_file: Option<&str>,
         child_limits: crate::config::ChildLimits,
         connect_timeout_secs: u64,
+        progress: Progress,
     ) -> Result<Backend> {
         let peer = match def.transport.as_str() {
             "stdio" => {
@@ -64,21 +69,32 @@ impl Backend {
                 .with_context(|| format!("backend '{namespace}'"))?;
                 let transport = TokioChildProcess::new(cmd)
                     .with_context(|| format!("spawning backend '{namespace}'"))?;
-                init_with_timeout(transport, connect_timeout_secs)
-                    .await
-                    .with_context(|| format!("initializing stdio backend '{namespace}'"))?
+                init_with_timeout(
+                    transport,
+                    connect_timeout_secs,
+                    progress.clone(),
+                    instance_id.clone(),
+                )
+                .await
+                .with_context(|| format!("initializing stdio backend '{namespace}'"))?
             }
             "http" => {
                 let config =
                     http_config(def, env).with_context(|| format!("backend '{namespace}'"))?;
                 let transport = StreamableHttpClientTransport::from_config(config);
-                init_with_timeout(transport, connect_timeout_secs)
-                    .await
-                    .with_context(|| format!("connecting http backend '{namespace}'"))?
+                init_with_timeout(
+                    transport,
+                    connect_timeout_secs,
+                    progress.clone(),
+                    instance_id.clone(),
+                )
+                .await
+                .with_context(|| format!("connecting http backend '{namespace}'"))?
             }
             other => bail!("unsupported transport '{other}' for backend '{namespace}'"),
         };
         Ok(Backend {
+            progress,
             instance_id,
             namespace,
             display_name,
@@ -126,7 +142,14 @@ impl Backend {
                     .stderr(std::process::Stdio::piped())
                     .spawn()
                     .context("spawning backend")?;
-                match init_with_timeout(transport, connect_timeout_secs).await {
+                match init_with_timeout(
+                    transport,
+                    connect_timeout_secs,
+                    Progress::default(),
+                    instance_id.to_string(),
+                )
+                .await
+                {
                     Ok(peer) => {
                         let snap = capture_snapshot(&peer).await;
                         let _ = peer.cancel().await;
@@ -147,9 +170,14 @@ impl Backend {
             }
             "http" => {
                 let transport = StreamableHttpClientTransport::from_config(http_config(def, env)?);
-                let peer = init_with_timeout(transport, connect_timeout_secs)
-                    .await
-                    .context("connecting http backend")?;
+                let peer = init_with_timeout(
+                    transport,
+                    connect_timeout_secs,
+                    Progress::default(),
+                    instance_id.to_string(),
+                )
+                .await
+                .context("connecting http backend")?;
                 let snap = capture_snapshot(&peer).await;
                 let _ = peer.cancel().await;
                 Ok(snap)
@@ -254,19 +282,47 @@ impl Backend {
     }
 
     /// Call a tool on this backend by its *original* (un-namespaced) name.
+    ///
+    /// `meta` is the calling request's `_meta` minus its progress token, so any
+    /// trace context (SEP-414) reaches the backend. `progress_to`, when set,
+    /// names the client peer and token that this call's progress notifications
+    /// belong to; the route is registered under the token rmcp assigns to the
+    /// upstream request, which is only knowable once the request is sent.
     pub async fn call_tool(
         &self,
         original_name: String,
         arguments: Option<serde_json::Map<String, serde_json::Value>>,
+        meta: Option<Meta>,
+        progress_to: Option<(Peer<RoleServer>, ProgressToken)>,
     ) -> Result<CallToolResult> {
         let mut params = CallToolRequestParams::new(original_name);
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
-        self.peer
-            .call_tool(params)
+        params.meta = meta;
+        let ctx = || format!("calling tool on '{}'", self.namespace);
+
+        // Sent as a cancellable request purely to learn the progress token rmcp
+        // assigned it; the response is then awaited exactly as `call_tool` does.
+        let handle = self
+            .peer
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+                PeerRequestOptions::no_options(),
+            )
             .await
-            .with_context(|| format!("calling tool on '{}'", self.namespace))
+            .with_context(ctx)?;
+        let _route: Option<ProgressGuard> = progress_to.and_then(|(peer, client_token)| {
+            self.progress.register(
+                progress::route_key(&self.instance_id, &handle.progress_token),
+                peer,
+                client_token,
+            )
+        });
+        match handle.await_response().await.with_context(ctx)? {
+            ServerResult::CallToolResult(result) => Ok(result),
+            other => bail!("backend '{}' answered with {other:?}", self.namespace),
+        }
     }
 
     /// Everything this live backend advertises (initialize result plus its
@@ -289,18 +345,54 @@ impl Backend {
     }
 }
 
+/// The hub's MCP *client* side, one per backend connection.
+///
+/// It declares no client capabilities — the hub offers backends no sampling,
+/// elicitation or roots, all of which the 2026-07-28 revision either deprecates
+/// or reshapes — and exists to relay the one server-to-client message that does
+/// pass through a proxy today: progress for an in-flight call.
+#[derive(Clone)]
+pub struct BackendClient {
+    progress: Progress,
+    /// This backend's instance id, which scopes its connection-local progress
+    /// tokens in the shared routing table.
+    instance_id: String,
+}
+
+impl BackendClient {
+    pub fn new(progress: Progress, instance_id: String) -> Self {
+        Self {
+            progress,
+            instance_id,
+        }
+    }
+}
+
+impl rmcp::ClientHandler for BackendClient {
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let key = progress::route_key(&self.instance_id, &params.progress_token);
+        self.progress.forward(&key, params).await;
+    }
+}
+
 /// Run rmcp's client `initialize` handshake under a wall-clock cap (0 = no
 /// cap). On expiry the half-built connection is dropped — for stdio that kills
 /// the child via its cleanup guard — and a plain "timed out" error is returned.
 async fn init_with_timeout<T, E, A>(
     transport: T,
     secs: u64,
-) -> Result<RunningService<RoleClient, ()>>
+    progress: Progress,
+    instance_id: String,
+) -> Result<RunningService<RoleClient, BackendClient>>
 where
     T: rmcp::transport::IntoTransport<RoleClient, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let fut = serve_client((), transport);
+    let fut = serve_client(BackendClient::new(progress, instance_id), transport);
     if secs == 0 {
         return Ok(fut.await?);
     }
@@ -316,7 +408,7 @@ where
 /// lists rather than failing the probe — the probe's job is still "did it
 /// start"; the snapshot is best-effort extra.
 async fn capture_snapshot(
-    peer: &RunningService<RoleClient, ()>,
+    peer: &RunningService<RoleClient, BackendClient>,
 ) -> crate::instances::CapabilitiesSnapshot {
     let server = peer.peer_info().as_deref().cloned().unwrap_or_default();
     let caps = server.capabilities.clone();

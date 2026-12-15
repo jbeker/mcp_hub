@@ -311,6 +311,10 @@ impl ServerHandler for HubProxy {
                 }
             }
         }
+        // A stable order lets clients cache the list and keeps prompt caches
+        // warm across reconnects (a SHOULD since 2026-07-28). Namespacing makes
+        // the tool name a (server, tool) sort key already.
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
         tracing::info!(
             backends = backends.len(),
             tools = tools.len(),
@@ -413,11 +417,23 @@ impl ServerHandler for HubProxy {
                 })
                 .unwrap_or_default()
         };
+        // If the client is tracking this call's progress, tell the backend where
+        // to send it. The request's `_meta` lives on the context — rmcp moves it
+        // there when it dispatches — and everything in it apart from the
+        // progress token (which the upstream request numbers itself) rides along
+        // to the backend untouched.
+        let mut meta = context.meta.clone();
+        let progress_to = meta
+            .get_progress_token()
+            .map(|token| (context.peer.clone(), token));
+        meta.remove("progressToken");
+        let meta = (!meta.is_empty()).then_some(meta);
+
         let t0 = std::time::Instant::now();
         let outcome = self
             .with_call_timeout(
                 &request.name,
-                backend.call_tool(original.to_string(), request.arguments),
+                backend.call_tool(original.to_string(), request.arguments, meta, progress_to),
             )
             .await;
         let elapsed = t0.elapsed();
@@ -501,6 +517,7 @@ impl ServerHandler for HubProxy {
                 Err(e) => tracing::debug!(namespace = %namespace, error = %e, "no resources"),
             }
         }
+        resources.sort_by(|a, b| a.uri.cmp(&b.uri));
         Ok(ListResourcesResult {
             resources,
             next_cursor: None,
@@ -546,6 +563,7 @@ impl ServerHandler for HubProxy {
                 Err(e) => tracing::debug!(namespace = %namespace, error = %e, "no templates"),
             }
         }
+        resource_templates.sort_by(|a, b| a.uri_template.cmp(&b.uri_template));
         Ok(ListResourceTemplatesResult {
             resource_templates,
             next_cursor: None,
@@ -643,6 +661,7 @@ impl ServerHandler for HubProxy {
                 Err(e) => tracing::debug!(namespace = %namespace, error = %e, "no prompts"),
             }
         }
+        prompts.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(ListPromptsResult {
             prompts,
             next_cursor: None,

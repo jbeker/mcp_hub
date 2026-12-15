@@ -633,10 +633,9 @@ pub async fn login_finish(
                 .iter()
                 .map(DiscoverableKey::from)
                 .collect();
-            let verified =
-                state
-                    .webauthn
-                    .finish_discoverable_authentication(&cred, auth_state, &keys);
+            let verified = state
+                .webauthn
+                .finish_discoverable_authentication(&cred, auth_state, &keys);
             (user.id, verified)
         }
     };
