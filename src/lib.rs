@@ -349,6 +349,10 @@ pub fn build_router(state: AppState, static_dir: &str) -> Router {
         .route("/auth/register/start", post(wa::register_start))
         .route("/auth/register/finish", post(wa::register_finish))
         .route("/auth/login/start", post(wa::login_start))
+        .route(
+            "/auth/login/discoverable/start",
+            post(wa::login_discoverable_start),
+        )
         .route("/auth/login/finish", post(wa::login_finish))
         .route("/auth/recover/start", post(wa::recover_start))
         // OAuth 2.1 discovery metadata

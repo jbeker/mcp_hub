@@ -105,6 +105,72 @@ async function doLogin(handle) {
   window.location.href = result.redirect || "/";
 }
 
+// Sign in without a handle: the challenge names no credentials, so the browser
+// offers whatever discoverable passkeys it holds for this site and the chosen
+// one tells the server which account it belongs to.
+//
+// `mediation: "conditional"` keeps the request pending in the background and
+// surfaces the passkeys in the handle field's autofill menu instead of a modal;
+// the default mediation opens the browser's picker immediately.
+async function doDiscoverableLogin(mediation, signal) {
+  const challenge = await postJson("/auth/login/discoverable/start", {});
+  const publicKey = decodeRequestOptions(challenge.publicKey);
+  const cred = await navigator.credentials.get({ publicKey, mediation, signal });
+  // An aborted conditional request resolves with null in some browsers.
+  if (!cred) return;
+  const result = await postJson("/auth/login/finish", encodeAssertion(cred));
+  window.location.href = result.redirect || "/";
+}
+
+// The in-flight conditional request, so submitting the form can abort it (only
+// one credential request may be outstanding at a time).
+let conditionalAbort = null;
+
+function abortConditionalLogin() {
+  if (conditionalAbort) {
+    conditionalAbort.abort();
+    conditionalAbort = null;
+  }
+}
+
+// Arm autofill-driven sign-in on page load, where the browser supports it. The
+// request sits pending until the user picks a passkey, so most sign-ins need no
+// handle typed at all.
+async function armConditionalLogin() {
+  if (!window.PublicKeyCredential || !PublicKeyCredential.isConditionalMediationAvailable) return;
+  try {
+    if (!(await PublicKeyCredential.isConditionalMediationAvailable())) return;
+  } catch (e) {
+    return;
+  }
+  abortConditionalLogin();
+  conditionalAbort = new AbortController();
+  const signal = conditionalAbort.signal;
+  let cred;
+  try {
+    const challenge = await postJson("/auth/login/discoverable/start", {});
+    const publicKey = decodeRequestOptions(challenge.publicKey);
+    cred = await navigator.credentials.get({ publicKey, mediation: "conditional", signal });
+  } catch (e) {
+    // Aborts and cancellations are routine, and a failed start still leaves the
+    // handle flow available, so nothing is reported here.
+    return;
+  }
+  if (!cred) return;
+  conditionalAbort = null;
+  // Past this point the user picked a passkey, so failures are worth showing.
+  try {
+    const result = await postJson("/auth/login/finish", encodeAssertion(cred));
+    window.location.href = result.redirect || "/";
+  } catch (e) {
+    const err = document.getElementById("login-error");
+    if (err) err.textContent = e.message;
+    // That ceremony is spent (the server-side state expires after a few
+    // minutes); re-arm so a second pick works.
+    armConditionalLogin();
+  }
+}
+
 // Enroll an additional passkey onto the signed-in account.
 async function doAddPasskey() {
   const challenge = await postJson("/account/passkeys/add/start", {});
@@ -144,14 +210,22 @@ function wire() {
   }
   const login = document.getElementById("login-form");
   if (login) {
+    armConditionalLogin();
     login.addEventListener("submit", async (e) => {
       e.preventDefault();
       const err = document.getElementById("login-error");
       err.textContent = "";
+      // Only one credential request may be in flight, so the pending autofill
+      // one has to go before this explicit attempt starts.
+      abortConditionalLogin();
       try {
-        await doLogin(document.getElementById("login-handle").value.trim());
+        const handle = document.getElementById("login-handle").value.trim();
+        // No handle typed: let the browser's own picker choose the passkey.
+        if (handle) await doLogin(handle);
+        else await doDiscoverableLogin();
       } catch (e) {
         err.textContent = e.message;
+        armConditionalLogin();
       }
     });
   }

@@ -214,6 +214,13 @@ To allow open self-registration instead (no invite needed), set
 
 ## Passkeys and account recovery
 
+Signing in needs no handle: `/login` arms a conditional (autofill) WebAuthn
+request as soon as it loads, so the browser offers the passkeys it holds for the
+hub and the chosen one identifies the account. Submitting the form with the
+handle blank opens the browser's passkey picker instead. The handle field stays
+as the fallback for credentials a browser cannot discover — a security key
+enrolled without a resident key — and for browsers without conditional UI.
+
 Auth is passkey-only, so a lost device must not mean a lost account. Two
 safeguards:
 

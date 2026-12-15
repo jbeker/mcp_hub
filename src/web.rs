@@ -3216,12 +3216,17 @@ pub async fn login_page(
         return Redirect::to("/").into_response();
     }
     let jar = with_next(jar, &state, q.next);
+    // The handle is optional: auth.js arms a conditional (autofill) passkey
+    // request on load, and an empty submit opens the browser's passkey picker.
+    // Typing a handle is the fallback for credentials the browser cannot
+    // discover, such as a security key enrolled without a resident key.
     let body = r#"<h1>Sign in</h1>
 <form id="login-form">
-  <label>Handle<input id="login-handle" name="handle" autocomplete="username webauthn" required></label>
+  <label>Handle <span class="muted">(optional)</span><input id="login-handle" name="handle" autocomplete="username webauthn"></label>
   <button id="login-btn" type="submit">Sign in with passkey</button>
 </form>
 <p class="error" id="login-error"></p>
+<p class="muted">Your browser should offer your passkey without a handle; enter one only if it does not.</p>
 <p class="muted">Need an account? <a href="/register">Register</a></p>
 <p class="muted">Lost your device? <a href="/recover">Recover access</a></p>"#;
     (jar, page("Sign in", body)).into_response()

@@ -160,6 +160,36 @@ async fn login_start_does_not_enumerate_users() {
 }
 
 #[tokio::test]
+async fn discoverable_login_start_issues_an_open_challenge() {
+    // No handle, no account lookup: the challenge must name no credentials and
+    // ask for conditional mediation, so the browser can offer a passkey it
+    // discovered on its own.
+    let resp = app(test_state().await)
+        .oneshot(
+            Request::post("/auth/login/discoverable/start")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .any(|v| v.to_str().unwrap().starts_with("hub_ceremony=")));
+    let json: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert!(json["publicKey"]["challenge"].is_string());
+    assert_eq!(json["mediation"], "conditional");
+    let allow = &json["publicKey"]["allowCredentials"];
+    assert!(
+        allow.is_null() || allow.as_array().is_some_and(|a| a.is_empty()),
+        "challenge must not name credentials: {allow}"
+    );
+}
+
+#[tokio::test]
 async fn registration_closed_after_first_user() {
     let state = test_state().await;
     // Simulate an existing account; open registration is off by default.

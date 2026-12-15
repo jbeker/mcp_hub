@@ -38,7 +38,13 @@ base64 = "0.22"
 sha2 = "0.10"
 
 # Auth: passkeys + signed cookies
-webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation"] }
+# `conditional-ui` exposes the discoverable-credential ceremony, which backs
+# the handle-free sign-in (browser autofill picks the passkey and tells us which
+# account it belongs to).
+webauthn-rs = { version = "0.5", features = [
+    "danger-allow-state-serialisation",
+    "conditional-ui",
+] }
 axum-extra = { version = "0.10", features = ["cookie", "cookie-signed"] }
 url = "2"
 

@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use time::Duration as TimeDuration;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
-    CreationChallengeResponse, Passkey, PasskeyAuthentication, PasskeyRegistration,
-    PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Url, Webauthn,
-    WebauthnBuilder,
+    CreationChallengeResponse, DiscoverableAuthentication, DiscoverableKey, Passkey,
+    PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    RequestChallengeResponse, Url, Webauthn, WebauthnBuilder,
 };
 
 use crate::auth::session;
@@ -60,10 +60,22 @@ pub struct RegCeremony {
     pub created_at: i64,
 }
 
+/// How an in-flight sign-in identifies the account.
+pub enum AuthKind {
+    /// The user typed a handle, so the challenge names that account's
+    /// credentials and the account is known before the assertion arrives.
+    Handle {
+        state: PasskeyAuthentication,
+        user_id: String,
+    },
+    /// No handle: the challenge names no credentials, the browser picks a
+    /// discoverable passkey, and its user handle names the account at finish.
+    Discoverable { state: DiscoverableAuthentication },
+}
+
 /// In-flight authentication ceremony state.
 pub struct AuthCeremony {
-    pub state: PasskeyAuthentication,
-    pub user_id: String,
+    pub kind: AuthKind,
     pub created_at: i64,
 }
 
@@ -526,8 +538,40 @@ pub async fn login_start(
         &state.auth_states,
         cid.clone(),
         AuthCeremony {
-            state: auth_state,
-            user_id: user.id.clone(),
+            kind: AuthKind::Handle {
+                state: auth_state,
+                user_id: user.id.clone(),
+            },
+            created_at: crate::util::now_unix(),
+        },
+    )?;
+
+    let jar = jar.add(ceremony_cookie(cid, state.config.cookie_secure()));
+    Ok((jar, Json(rcr)))
+}
+
+/// `POST /auth/login/discoverable/start` — begin a sign-in with no handle.
+///
+/// The challenge carries no credential ids, so the browser offers whichever
+/// discoverable passkeys it holds for this relying party (in the handle field's
+/// autofill menu, or in its own picker) and the chosen one reports the account
+/// it belongs to. Nothing is looked up here, so this leaks nothing about which
+/// accounts exist.
+pub async fn login_discoverable_start(
+    State(state): State<AppState>,
+    jar: SignedCookieJar,
+) -> Result<(SignedCookieJar, Json<RequestChallengeResponse>), ApiError> {
+    let (rcr, auth_state) = state
+        .webauthn
+        .start_discoverable_authentication()
+        .map_err(|e| bad(format!("could not start authentication: {e}")))?;
+
+    let cid = crate::util::new_id();
+    insert_ceremony(
+        &state.auth_states,
+        cid.clone(),
+        AuthCeremony {
+            kind: AuthKind::Discoverable { state: auth_state },
             created_at: crate::util::now_unix(),
         },
     )?;
@@ -551,14 +595,57 @@ pub async fn login_finish(
         .remove(&cid)
         .ok_or_else(|| bad("login expired; please try again"))?;
 
-    let result = match state
-        .webauthn
-        .finish_passkey_authentication(&cred, &ceremony.state)
-    {
+    // Resolve the account and verify the assertion against it. For a
+    // handle-scoped ceremony the account was fixed at start; for a discoverable
+    // one the assertion's user handle names it, so look it up (and load its
+    // credentials) before verifying.
+    let (user_id, verified) = match ceremony.kind {
+        AuthKind::Handle {
+            state: auth_state,
+            user_id,
+        } => {
+            let verified = state
+                .webauthn
+                .finish_passkey_authentication(&cred, &auth_state);
+            (user_id, verified)
+        }
+        AuthKind::Discoverable { state: auth_state } => {
+            let unknown = || ApiError::new(StatusCode::UNAUTHORIZED, "login failed");
+            let (uuid, _cred_id) = state
+                .webauthn
+                .identify_discoverable_authentication(&cred)
+                .map_err(|_| unknown())?;
+            let user_id = uuid.to_string();
+            let user = users::find_by_id(&state.db, &user_id)
+                .await
+                .map_err(ApiError::from)?
+                .filter(|u| !u.disabled);
+            let Some(user) = user else {
+                crate::audit::event("auth.login_failed")
+                    .actor_id(&user_id)
+                    .request(&info)
+                    .denied("unknown_or_disabled_account");
+                return Err(unknown());
+            };
+            let keys: Vec<DiscoverableKey> = users::passkeys_for_user(&state.db, &user.id)
+                .await
+                .map_err(ApiError::from)?
+                .iter()
+                .map(DiscoverableKey::from)
+                .collect();
+            let verified =
+                state
+                    .webauthn
+                    .finish_discoverable_authentication(&cred, auth_state, &keys);
+            (user.id, verified)
+        }
+    };
+
+    let result = match verified {
         Ok(r) => r,
         Err(e) => {
             crate::audit::event("auth.login_failed")
-                .actor_id(&ceremony.user_id)
+                .actor_id(&user_id)
                 .request(&info)
                 .denied("bad_assertion");
             return Err(ApiError::new(
@@ -570,7 +657,7 @@ pub async fn login_finish(
 
     // Advance the stored signature counter if the authenticator reports a change.
     if result.needs_update() {
-        if let Ok(passkeys) = users::passkeys_for_user(&state.db, &ceremony.user_id).await {
+        if let Ok(passkeys) = users::passkeys_for_user(&state.db, &user_id).await {
             if let Some(mut pk) = passkeys
                 .into_iter()
                 .find(|pk| pk.cred_id().as_ref() == result.cred_id().as_ref())
@@ -586,13 +673,13 @@ pub async fn login_finish(
 
     let sid = session::create(
         &state.db,
-        &ceremony.user_id,
+        &user_id,
         &info,
         state.config.session_idle_ttl_secs,
     )
     .await
     .map_err(ApiError::from)?;
-    let handle = users::find_by_id(&state.db, &ceremony.user_id)
+    let handle = users::find_by_id(&state.db, &user_id)
         .await
         .ok()
         .flatten()
@@ -600,7 +687,7 @@ pub async fn login_finish(
         .unwrap_or_default();
     crate::audit::event("auth.login")
         .actor(&handle)
-        .actor_id(&ceremony.user_id)
+        .actor_id(&user_id)
         .request(&info)
         .ok();
     let secure = state.config.cookie_secure();
