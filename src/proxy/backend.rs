@@ -2,27 +2,28 @@
 //! wrapped as an MCP client whose tools the hub re-exports under a namespace.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::http::{header, HeaderValue};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, GetPromptRequestParams,
     GetPromptResult, Implementation, InitializeResult, InputRequiredResult, InputResponses,
-    ProgressNotificationParam, ProgressToken, Prompt, ProtocolVersion, ReadResourceRequestParams,
+    ProgressNotificationParam, Prompt, ProtocolVersion, ReadResourceRequestParams,
     ReadResourceResult, RequestMetaObject, Resource, ResourceContents, ResourceTemplate,
     ServerCapabilities, ServerResult, Tool,
 };
 use rmcp::service::{
-    serve_client_with_lifecycle, ClientLifecycleMode, NotificationContext, Peer,
-    PeerRequestOptions, RunningService,
+    serve_client_with_lifecycle, ClientLifecycleMode, NotificationContext, PeerRequestOptions,
+    RunningService,
 };
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{RoleClient, RoleServer};
+use rmcp::RoleClient;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::instances::ServerDef;
-use crate::proxy::progress::{self, Progress, ProgressGuard};
+use crate::proxy::progress::{self, Progress, ProgressGuard, ProgressTarget};
 
 /// What a backend answered a tool call with.
 pub enum BackendCall {
@@ -304,9 +305,10 @@ impl Backend {
     ///
     /// `meta` is the calling request's `_meta` minus its progress token, so any
     /// trace context (SEP-414) reaches the backend. `progress_to`, when set,
-    /// names the client peer and token that this call's progress notifications
-    /// belong to; the route is registered under the token rmcp assigns to the
-    /// upstream request, which is only knowable once the request is sent.
+    /// says where this call's progress notifications go — the calling client, or
+    /// the task that takes the call over; the route is registered under the token
+    /// rmcp assigns to the upstream request, which is only knowable once the
+    /// request is sent.
     /// `round` carries an MRTR continuation: the responses the client gave to
     /// this backend's previous input requests, and the state it asked to have
     /// echoed back.
@@ -315,7 +317,7 @@ impl Backend {
         original_name: String,
         arguments: Option<serde_json::Map<String, serde_json::Value>>,
         meta: Option<RequestMetaObject>,
-        progress_to: Option<(Peer<RoleServer>, ProgressToken)>,
+        progress_to: Option<Arc<ProgressTarget>>,
         round: Option<CallRound>,
     ) -> Result<BackendCall> {
         let mut params = CallToolRequestParams::new(original_name);
@@ -339,11 +341,10 @@ impl Backend {
             )
             .await
             .with_context(ctx)?;
-        let _route: Option<ProgressGuard> = progress_to.and_then(|(peer, client_token)| {
+        let _route: Option<ProgressGuard> = progress_to.and_then(|target| {
             self.progress.register(
                 progress::route_key(&self.instance_id, &handle.progress_token),
-                peer,
-                client_token,
+                target,
             )
         });
         match handle.await_response().await.with_context(ctx)? {

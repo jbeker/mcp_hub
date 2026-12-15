@@ -51,6 +51,16 @@ struct SleepArgs {
     ms: u64,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ProgressArgs {
+    /// How many progress notifications to emit (default 2).
+    #[serde(default)]
+    steps: Option<u32>,
+    /// How long to wait between them, in milliseconds (default 0).
+    #[serde(default)]
+    ms: Option<u64>,
+}
+
 #[tool_router]
 impl Mock {
     fn new() -> Self {
@@ -83,16 +93,22 @@ impl Mock {
     }
 
     #[tool(
-        description = "Emit two progress notifications before replying (used to test progress relay)"
+        description = "Emit progress notifications before replying (used to test progress relay)"
     )]
     async fn progress(
         &self,
+        Parameters(args): Parameters<ProgressArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        let steps = args.steps.unwrap_or(2);
+        let gap = args.ms.unwrap_or(0);
         if let Some(token) = context.meta.get_progress_token() {
-            for step in 1..=2u32 {
+            for step in 1..=steps {
+                if gap > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+                }
                 let note = ProgressNotificationParam::new(token.clone(), step as f64)
-                    .with_total(2.0)
+                    .with_total(steps as f64)
                     .with_message(format!("step {step}"));
                 let _ = context.peer.notify_progress(note).await;
             }

@@ -32,6 +32,7 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use tokio::sync::Mutex;
 
 use crate::proxy::backend::{unwrap_uri, Backend, BackendCall, CallRound};
+use crate::proxy::progress::ProgressTarget;
 use crate::proxy::{management, AuthedUser, McpEndpoint};
 use crate::AppState;
 
@@ -221,7 +222,10 @@ impl HubProxy {
         let state = self.state.clone();
         let status = format!("{} is still running", promoted.tool);
         self.promote_future(
-            move |task_context| Box::pin(run_promoted(state, promoted, call, task_context)),
+            move |task_context| {
+                promoted.progress.redirect_to_task(task_context.clone());
+                Box::pin(run_promoted(state, promoted, call, task_context))
+            },
             status,
             context,
         )
@@ -455,6 +459,10 @@ struct PromotedCall {
     user: String,
     namespace: String,
     started: std::time::Instant,
+    /// The call's progress destination, re-pointed at the task on promotion so
+    /// its reports keep reaching the caller — as `statusMessage`, since the
+    /// client peer they were going to died with the request.
+    progress: Arc<ProgressTarget>,
 }
 
 /// Run a promoted call to its end inside the task that now owns it.
@@ -520,7 +528,7 @@ async fn run_promoted(
                 call.tool.clone(),
                 call.arguments.clone(),
                 None,
-                None,
+                Some(call.progress.clone()),
                 Some(CallRound {
                     input_responses: responses,
                     request_state: input_required.request_state,
@@ -875,9 +883,14 @@ impl ServerHandler for HubProxy {
         // progress token (which the upstream request numbers itself) rides along
         // to the backend untouched.
         let mut meta = context.meta.clone();
-        let progress_to = meta
-            .get_progress_token()
-            .map(|token| (context.peer.clone(), token));
+        // A target even when the client asked for nothing: the SDK gives every
+        // outbound request a progress token, so the backend reports regardless,
+        // and a call that is later promoted turns those reports into the task's
+        // status message.
+        let progress = match meta.get_progress_token() {
+            Some(token) => ProgressTarget::for_client(context.peer.clone(), token),
+            None => ProgressTarget::discarded(),
+        };
         meta.remove("progressToken");
         let meta = (!meta.is_empty()).then_some(meta);
 
@@ -891,9 +904,10 @@ impl ServerHandler for HubProxy {
             let backend = backend.clone();
             let tool = original.to_string();
             let arguments = request.arguments.clone();
+            let progress = progress.clone();
             async move {
                 backend
-                    .call_tool(tool, arguments, meta, progress_to, round)
+                    .call_tool(tool, arguments, meta, Some(progress), round)
                     .await
             }
         };
@@ -914,6 +928,7 @@ impl ServerHandler for HubProxy {
                             user: user.clone(),
                             namespace: ns.to_string(),
                             started: t0,
+                            progress,
                         },
                         &context,
                     )

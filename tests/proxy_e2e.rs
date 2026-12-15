@@ -2992,3 +2992,61 @@ async fn fast_management_calls_answer_inline() {
 
     let _ = client.cancel().await;
 }
+
+/// Progress survives promotion. The client peer a running call was reporting to
+/// dies with the request, so once the call becomes a task its reports have to
+/// arrive as the task's status message instead.
+#[tokio::test]
+async fn promoted_calls_report_progress_as_task_status() {
+    let limits = Limits {
+        task_promote_secs: 1,
+        ..Limits::default()
+    };
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend_limits(limits).await;
+    let client = connect_task_client(&base, group_token(&state, &base, &user_id, "client")).await;
+
+    // Four steps, 600ms apart: the call is still going at the one-second
+    // promotion deadline and keeps reporting afterwards.
+    let mut params = CallToolRequestParams::new("mock__progress");
+    params.arguments = args(serde_json::json!({"steps": 4, "ms": 600}));
+    let response = client.call_tool_once(params).await.unwrap();
+    let rmcp::model::CallToolResponse::Task(handle) = response else {
+        panic!("expected a task handle, got {response:?}");
+    };
+    let task_id = handle.task.task_id.clone();
+
+    let mut saw_progress = None;
+    let mut settled = None;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let got = client
+            .peer()
+            .get_task(rmcp::model::GetTaskParams::new(task_id.clone()))
+            .await
+            .unwrap();
+        if let Some(message) = got.task.task.status_message.clone() {
+            if message.contains("step") {
+                saw_progress = Some(message);
+            }
+        }
+        if got.task.task.status != rmcp::model::TaskStatus::Working {
+            settled = Some(got);
+            break;
+        }
+    }
+
+    let message = saw_progress.expect("the backend's progress should become task status");
+    // Carries both the backend's own wording and the step count.
+    assert!(message.contains("step"), "{message}");
+    assert!(message.contains("of 4"), "{message}");
+
+    let settled = settled.expect("task should settle");
+    assert_eq!(settled.task.task.status, rmcp::model::TaskStatus::Completed);
+    let rmcp::model::TaskPayload::Completed { result } = settled.task.payload else {
+        panic!("expected a completed payload");
+    };
+    let result: rmcp::model::CallToolResult = serde_json::from_value(result.into()).unwrap();
+    assert_eq!(result.content[0].as_text().unwrap().text, "done");
+
+    let _ = client.cancel().await;
+}

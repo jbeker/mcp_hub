@@ -159,10 +159,13 @@ untouched, so nothing pays for the feature except the calls that need it.
 - **Only clients that declared the extension** are handed tasks; everyone else
   waits for the call under `HUB_BACKEND_CALL_TIMEOUT_SECS` as before.
 
-Not done: a promoted call's progress notifications stop reaching the client,
-since the peer they were routed to dies with the request. Translating backend
-progress into the task's `statusMessage` would fix that and is the obvious next
-increment.
+Progress survives the handover. A call's progress destination is now a target
+the call shares with whoever takes it over: reports go to the calling client
+while it is listening, and become the task's `statusMessage` once the task owns
+the call — the peer they were going to dies with the request. A call the client
+never asked progress for still gets a target, because the SDK gives every
+outbound request a progress token of its own, so a promoted call reports even
+when the original caller wanted nothing.
 
 ## 6. Decided against, or waiting
 
