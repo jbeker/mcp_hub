@@ -121,8 +121,11 @@ The hub runs on `rmcp` 3.14 and serves both lifecycles: a client that sends
 - **Observability**: `subscriptions` joins `active_sessions` in runtime stats
   and `/metrics`, since a 2026-07-28 client never appears in the latter.
 
-Still open from the original plan: pagination, `Mcp-Method`/`Mcp-Name` on
-outbound requests, and the Tasks extension (item 5).
+Two of the original plan's items turned out to need nothing. The SDK's HTTP
+client emits the SEP-2243 `Mcp-Method` / `Mcp-Name` headers itself, gated on the
+negotiated revision. Pagination stays moot: the hub drains each backend's pages
+(`list_all_*`) and answers with one complete list, which is what a client wants
+from an aggregate. That leaves the Tasks extension (item 5).
 
 One risk carried by item 3's switch to the `Auto` lifecycle for backends: a
 backend that answers the `server/discover` probe neither with a result nor with
