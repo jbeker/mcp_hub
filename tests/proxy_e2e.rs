@@ -2531,3 +2531,24 @@ async fn aggregated_tools_are_ordered_deterministically() {
 
     let _ = client.cancel().await;
 }
+
+/// The hub negotiates the newest revision it actually implements. The SDK knows
+/// 2026-07-28, whose stateless core the hub has not adopted, so a client must
+/// come away on the newest `initialize`-based revision instead.
+#[tokio::test]
+async fn negotiates_the_newest_initialize_revision() {
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend().await;
+    let client = connect_at(
+        &base,
+        "/mcp/g",
+        group_token(&state, &base, &user_id, "client"),
+    )
+    .await;
+    let version = client
+        .peer_info()
+        .as_deref()
+        .map(|i| i.protocol_version.clone())
+        .expect("server peer info");
+    assert_eq!(version, rmcp::model::ProtocolVersion::V_2025_11_25);
+    let _ = client.cancel().await;
+}

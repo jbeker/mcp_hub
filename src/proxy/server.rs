@@ -6,10 +6,10 @@
 //! a reconnecting client reuses warm backends instead of cold-starting them.
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, GetPromptRequestParams, GetPromptResult, Icon,
-    Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+    CacheScope, CallToolRequestParams, CallToolResponse, GetPromptRequestParams, GetPromptResponse,
+    Icon, Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
-    ReadResourceResult, ServerCapabilities, ServerInfo,
+    ReadResourceResponse, ServerCapabilities, ServerConfig,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -32,6 +32,24 @@ use tokio::sync::Mutex;
 use crate::proxy::backend::{unwrap_uri, Backend};
 use crate::proxy::{management, AuthedUser, McpEndpoint};
 use crate::AppState;
+
+/// How long a client may treat one of the hub's aggregate lists as fresh
+/// (SEP-2549, `ttlMs`). The hub pushes `notifications/*/list_changed` when a
+/// user's backend set changes, so this is a backstop for clients that cache
+/// instead of subscribing; it matches the keep-warm sweep that refreshes each
+/// backend's tool list.
+const LIST_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// Attach this hub's caching hints to a list result. `private` is not a
+/// formality: a list depends on the calling user *and* on which backends their
+/// credential is allowed, so no shared intermediary may serve it to anyone else.
+macro_rules! cacheable {
+    ($result:expr) => {
+        $result
+            .with_ttl_ms(LIST_TTL_MS)
+            .with_cache_scope(CacheScope::Private)
+    };
+}
 
 /// One aggregating proxy session.
 pub struct HubProxy {
@@ -230,10 +248,21 @@ impl HubProxy {
 }
 
 impl ServerHandler for HubProxy {
-    fn get_info(&self) -> ServerInfo {
-        // ServerInfo / Implementation / Icon are #[non_exhaustive] in rmcp 2.x,
-        // so build from constructors + public-field assignment rather than a
-        // struct literal.
+    /// Cap the hub at the newest revision that still uses the `initialize`
+    /// handshake. The SDK would otherwise offer every revision it knows,
+    /// including 2026-07-28 — whose stateless core, `server/discover` and
+    /// `subscriptions/listen` the hub does not implement yet (see
+    /// PROTOCOL_ROADMAP.md item 4). A peer asking for a newer revision
+    /// negotiates down to this one instead of getting a half-kept promise.
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(
+            &ProtocolVersion::LATEST_WITH_INITIALIZE,
+        ))
+    }
+
+    fn get_info(&self) -> ServerConfig {
+        // Implementation / Icon are #[non_exhaustive], so build from
+        // constructors + public-field assignment rather than a struct literal.
         let icon = Icon::new(HUB_ICON_DATA_URI.clone())
             .with_mime_type("image/png")
             .with_sizes(vec!["96x96".into()]);
@@ -241,8 +270,8 @@ impl ServerHandler for HubProxy {
         server_info.title = Some("MCP Hub".into());
         server_info.icons = Some(vec![icon]);
 
-        let mut info = ServerInfo::default();
-        info.protocol_version = ProtocolVersion::default();
+        let mut info = ServerConfig::default();
+        info.protocol_version = ProtocolVersion::LATEST_WITH_INITIALIZE;
         info.capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_tool_list_changed()
@@ -275,11 +304,9 @@ impl ServerHandler for HubProxy {
         let group_id = match Self::endpoint(&context)? {
             McpEndpoint::Management => {
                 let authed = self.bind(&context).await?;
-                return Ok(ListToolsResult {
-                    tools: management::tools(authed.admin),
-                    next_cursor: None,
-                    meta: None,
-                });
+                return Ok(cacheable!(ListToolsResult::with_all_items(
+                    management::tools(authed.admin,)
+                )));
             }
             McpEndpoint::Group { group_id, .. } => group_id,
         };
@@ -321,18 +348,14 @@ impl ServerHandler for HubProxy {
             elapsed_ms = t0.elapsed().as_millis() as u64,
             "served tools/list"
         );
-        Ok(ListToolsResult {
-            tools,
-            next_cursor: None,
-            meta: None,
-        })
+        Ok(cacheable!(ListToolsResult::with_all_items(tools)))
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let group_id = match Self::endpoint(&context)? {
             McpEndpoint::Management => {
                 // The base endpoint handles management tools in-process and
@@ -372,7 +395,7 @@ impl ServerHandler for HubProxy {
                 self.state
                     .metrics
                     .record_call(user, "hub", op, t0.elapsed(), kind);
-                return result;
+                return result.map(CallToolResponse::from);
             }
             McpEndpoint::Group { group_id, .. } => {
                 if management::is_management_tool(&request.name) {
@@ -475,7 +498,7 @@ impl ServerHandler for HubProxy {
             "proxied tool call done"
         );
         self.check_response_size(&result)?;
-        Ok(result)
+        Ok(result.into())
     }
 
     async fn list_resources(
@@ -486,11 +509,7 @@ impl ServerHandler for HubProxy {
         let group_id = match Self::endpoint(&context)? {
             McpEndpoint::Management => {
                 self.bind(&context).await?;
-                return Ok(ListResourcesResult {
-                    resources: Vec::new(),
-                    next_cursor: None,
-                    meta: None,
-                });
+                return Ok(cacheable!(ListResourcesResult::with_all_items(Vec::new())));
             }
             McpEndpoint::Group { group_id, .. } => group_id,
         };
@@ -518,11 +537,7 @@ impl ServerHandler for HubProxy {
             }
         }
         resources.sort_by(|a, b| a.uri.cmp(&b.uri));
-        Ok(ListResourcesResult {
-            resources,
-            next_cursor: None,
-            meta: None,
-        })
+        Ok(cacheable!(ListResourcesResult::with_all_items(resources)))
     }
 
     async fn list_resource_templates(
@@ -533,11 +548,9 @@ impl ServerHandler for HubProxy {
         let group_id = match Self::endpoint(&context)? {
             McpEndpoint::Management => {
                 self.bind(&context).await?;
-                return Ok(ListResourceTemplatesResult {
-                    resource_templates: Vec::new(),
-                    next_cursor: None,
-                    meta: None,
-                });
+                return Ok(cacheable!(ListResourceTemplatesResult::with_all_items(
+                    Vec::new(),
+                )));
             }
             McpEndpoint::Group { group_id, .. } => group_id,
         };
@@ -564,18 +577,16 @@ impl ServerHandler for HubProxy {
             }
         }
         resource_templates.sort_by(|a, b| a.uri_template.cmp(&b.uri_template));
-        Ok(ListResourceTemplatesResult {
+        Ok(cacheable!(ListResourceTemplatesResult::with_all_items(
             resource_templates,
-            next_cursor: None,
-            meta: None,
-        })
+        )))
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         let group_id = match Self::endpoint(&context)? {
             McpEndpoint::Management => {
                 return Err(McpError::invalid_params(
@@ -621,7 +632,7 @@ impl ServerHandler for HubProxy {
             "proxied read_resource done"
         );
         self.check_response_size(&result)?;
-        Ok(result)
+        Ok(result.into())
     }
 
     async fn list_prompts(
@@ -632,11 +643,7 @@ impl ServerHandler for HubProxy {
         let group_id = match Self::endpoint(&context)? {
             McpEndpoint::Management => {
                 self.bind(&context).await?;
-                return Ok(ListPromptsResult {
-                    prompts: Vec::new(),
-                    next_cursor: None,
-                    meta: None,
-                });
+                return Ok(cacheable!(ListPromptsResult::with_all_items(Vec::new())));
             }
             McpEndpoint::Group { group_id, .. } => group_id,
         };
@@ -662,18 +669,14 @@ impl ServerHandler for HubProxy {
             }
         }
         prompts.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(ListPromptsResult {
-            prompts,
-            next_cursor: None,
-            meta: None,
-        })
+        Ok(cacheable!(ListPromptsResult::with_all_items(prompts)))
     }
 
     async fn get_prompt(
         &self,
         request: GetPromptRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<GetPromptResult, McpError> {
+    ) -> Result<GetPromptResponse, McpError> {
         let group_id = match Self::endpoint(&context)? {
             McpEndpoint::Management => {
                 return Err(McpError::invalid_params(
@@ -719,6 +722,6 @@ impl ServerHandler for HubProxy {
             "proxied get_prompt done"
         );
         self.check_response_size(&result)?;
-        Ok(result)
+        Ok(result.into())
     }
 }

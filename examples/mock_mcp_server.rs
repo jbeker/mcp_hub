@@ -15,7 +15,7 @@ use rmcp::model::{
     CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResult, ListPromptsResult,
     ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
     Prompt, PromptMessage, ReadResourceRequestParams, ReadResourceResult, Resource,
-    ResourceContents, Role, ServerCapabilities, ServerInfo,
+    ResourceContents, Role, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{
@@ -118,15 +118,11 @@ impl ServerHandler for Mock {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         env_delay("MOCK_LIST_DELAY_MS").await;
-        Ok(ListToolsResult {
-            tools: self.tool_router.list_all(),
-            next_cursor: None,
-            meta: None,
-        })
+        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
     }
 
-    fn get_info(&self) -> ServerInfo {
-        let mut info = ServerInfo::default();
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::default();
         info.capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
@@ -140,25 +136,23 @@ impl ServerHandler for Mock {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult {
-            resources: vec![Resource::new(RES_URI, "greeting")],
-            next_cursor: None,
-            meta: None,
-        })
+        Ok(ListResourcesResult::with_all_items(vec![Resource::new(
+            RES_URI, "greeting",
+        )]))
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<rmcp::model::ReadResourceResponse, McpError> {
         if request.uri != RES_URI {
             return Err(McpError::resource_not_found("no such resource", None));
         }
-        Ok(ReadResourceResult::new(vec![ResourceContents::text(
-            "hello from mock",
-            RES_URI,
-        )]))
+        Ok(
+            ReadResourceResult::new(vec![ResourceContents::text("hello from mock", RES_URI)])
+                .into(),
+        )
     }
 
     async fn list_prompts(
@@ -166,18 +160,18 @@ impl ServerHandler for Mock {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
-        Ok(ListPromptsResult {
-            prompts: vec![Prompt::new("hello", Some("A greeting prompt"), None)],
-            next_cursor: None,
-            meta: None,
-        })
+        Ok(ListPromptsResult::with_all_items(vec![Prompt::new(
+            "hello",
+            Some("A greeting prompt"),
+            None,
+        )]))
     }
 
     async fn get_prompt(
         &self,
         request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<GetPromptResult, McpError> {
+    ) -> Result<rmcp::model::GetPromptResponse, McpError> {
         if request.name != "hello" {
             return Err(McpError::invalid_params("no such prompt", None));
         }
@@ -185,7 +179,8 @@ impl ServerHandler for Mock {
             Role::User,
             "Say hello to the user.",
         )])
-        .with_description("A greeting prompt"))
+        .with_description("A greeting prompt")
+        .into())
     }
 }
 

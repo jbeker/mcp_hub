@@ -7,9 +7,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use axum::http::{header, HeaderValue};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, GetPromptRequestParams,
-    GetPromptResult, Meta, ProgressNotificationParam, ProgressToken, Prompt,
-    ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
-    ServerResult, Tool,
+    GetPromptResult, Implementation, InitializeResult, ProgressNotificationParam, ProgressToken,
+    Prompt, ReadResourceRequestParams, ReadResourceResult, RequestMetaObject, Resource,
+    ResourceContents, ResourceTemplate, ServerCapabilities, ServerResult, Tool,
 };
 use rmcp::service::{serve_client, NotificationContext, Peer, PeerRequestOptions, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -292,7 +292,7 @@ impl Backend {
         &self,
         original_name: String,
         arguments: Option<serde_json::Map<String, serde_json::Value>>,
-        meta: Option<Meta>,
+        meta: Option<RequestMetaObject>,
         progress_to: Option<(Peer<RoleServer>, ProgressToken)>,
     ) -> Result<CallToolResult> {
         let mut params = CallToolRequestParams::new(original_name);
@@ -410,7 +410,24 @@ where
 async fn capture_snapshot(
     peer: &RunningService<RoleClient, BackendClient>,
 ) -> crate::instances::CapabilitiesSnapshot {
-    let server = peer.peer_info().as_deref().cloned().unwrap_or_default();
+    // What the peer told us at initialize. rmcp reports this as `ServerPeerInfo`,
+    // whose `server_info` is optional (a 2026-07-28 peer need not identify
+    // itself); the stored snapshot keeps the `initialize`-result shape, so an
+    // anonymous peer gets an empty implementation rather than the hub's own.
+    let server = match peer.peer_info().as_deref().cloned() {
+        Some(info) => {
+            let mut r = InitializeResult::new(info.capabilities)
+                .with_protocol_version(info.protocol_version)
+                // A peer that did not name itself gets an empty implementation,
+                // never the hub's own (which is what the default would be).
+                .with_server_info(info.server_info.unwrap_or(Implementation::new("", "")));
+            if let Some(instructions) = info.instructions {
+                r = r.with_instructions(instructions);
+            }
+            r
+        }
+        None => InitializeResult::new(ServerCapabilities::default()),
+    };
     let caps = server.capabilities.clone();
     let tools = if caps.tools.is_some() {
         peer.list_all_tools().await.unwrap_or_else(|e| {
