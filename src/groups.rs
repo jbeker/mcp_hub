@@ -131,7 +131,11 @@ pub async fn set_members(
     instance_ids: &[String],
 ) -> Result<()> {
     let now = now_unix();
-    let mut tx = pool.begin().await?;
+    // BEGIN IMMEDIATE, not the default deferred BEGIN: this transaction reads
+    // and then writes, and SQLite refuses to upgrade a deferred transaction's
+    // read lock if another connection wrote in between — failing instantly with
+    // "database is locked" rather than waiting out `busy_timeout`.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let owned: Option<(String,)> =
         sqlx::query_as("SELECT id FROM connector_groups WHERE id = ? AND user_id = ?")
             .bind(group_id)

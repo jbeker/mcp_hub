@@ -601,7 +601,11 @@ pub async fn replace_env(
     instance_id: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let mut tx = pool.begin().await?;
+    // BEGIN IMMEDIATE, not the default deferred BEGIN: this transaction reads
+    // and then writes, and SQLite refuses to upgrade a deferred transaction's
+    // read lock if another connection wrote in between — failing instantly with
+    // "database is locked" rather than waiting out `busy_timeout`.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("DELETE FROM instance_secrets WHERE instance_id = ?")
         .bind(instance_id)
         .execute(&mut *tx)

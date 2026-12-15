@@ -45,7 +45,11 @@ pub async fn set_denials(
     denied: &[String],
 ) -> Result<()> {
     let now = now_unix();
-    let mut tx = pool.begin().await?;
+    // BEGIN IMMEDIATE, not the default deferred BEGIN: this transaction reads
+    // and then writes, and SQLite refuses to upgrade a deferred transaction's
+    // read lock if another connection wrote in between — failing instantly with
+    // "database is locked" rather than waiting out `busy_timeout`.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "DELETE FROM credential_backend_denials \
          WHERE credential_type = ? AND credential_id = ?",
