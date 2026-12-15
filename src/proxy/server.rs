@@ -9,7 +9,7 @@ use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, GetPromptRequestParams, GetPromptResponse,
     Icon, Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities, ServerConfig,
+    ReadResourceResponse, ServerCapabilities, ServerConfig, SubscriptionFilter,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -25,7 +25,7 @@ static HUB_ICON_DATA_URI: LazyLock<String> = LazyLock::new(|| {
     format!("data:image/png;base64,{}", BASE64.encode(png))
 });
 
-use rmcp::service::RequestContext;
+use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use tokio::sync::Mutex;
 
@@ -139,17 +139,33 @@ impl HubProxy {
                 handle: handle.clone(),
                 admin: authed.admin,
             });
-            // Register this session's notification peer before touching the
-            // pool, so a backend that finishes connecting after the bind
-            // budget can push tools/list_changed to this client too.
-            self.state
-                .register_client_peer(self.session_key, &authed.user_id, ctx.peer.clone());
-            crate::audit::event("mcp.bind")
-                .actor(&handle)
-                .actor_id(&authed.user_id)
-                .client_id(authed.client_id.as_deref())
-                .request(&authed.request)
-                .ok();
+            // 2026-07-28 removed sessions, so a request on that revision gets
+            // its own short-lived handler and binds again every time. Both the
+            // notification peer and the audit row describe a *session*: pushing
+            // to a peer that dies with the request is pointless, and recording a
+            // bind per request would bury the audit log. A stateless client
+            // receives change notifications through `subscriptions/listen`
+            // instead (see `listen`).
+            let session_based = ctx
+                .meta
+                .protocol_version()
+                .is_none_or(|v| v.has_initialize());
+            if session_based {
+                // Register this session's notification peer before touching the
+                // pool, so a backend that finishes connecting after the bind
+                // budget can push tools/list_changed to this client too.
+                self.state.register_client_peer(
+                    self.session_key,
+                    &authed.user_id,
+                    ctx.peer.clone(),
+                );
+                crate::audit::event("mcp.bind")
+                    .actor(&handle)
+                    .actor_id(&authed.user_id)
+                    .client_id(authed.client_id.as_deref())
+                    .request(&authed.request)
+                    .ok();
+            }
         }
         Ok(authed)
     }
@@ -248,16 +264,37 @@ impl HubProxy {
 }
 
 impl ServerHandler for HubProxy {
-    /// Cap the hub at the newest revision that still uses the `initialize`
-    /// handshake. The SDK would otherwise offer every revision it knows,
-    /// including 2026-07-28 — whose stateless core, `server/discover` and
-    /// `subscriptions/listen` the hub does not implement yet (see
-    /// PROTOCOL_ROADMAP.md item 4). A peer asking for a newer revision
-    /// negotiates down to this one instead of getting a half-kept promise.
-    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
-        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(
-            &ProtocolVersion::LATEST_WITH_INITIALIZE,
-        ))
+    /// Which change notifications this subscription may carry. The hub offers
+    /// the three list-changed streams it already advertises as capabilities;
+    /// per-resource subscriptions it has never supported, so they are dropped
+    /// from the accepted filter rather than silently never delivered.
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        let mut accepted = SubscriptionFilter::new();
+        accepted.tools_list_changed = requested.tools_list_changed.filter(|on| *on);
+        accepted.prompts_list_changed = requested.prompts_list_changed.filter(|on| *on);
+        accepted.resources_list_changed = requested.resources_list_changed.filter(|on| *on);
+        let any = accepted.tools_list_changed.is_some()
+            || accepted.prompts_list_changed.is_some()
+            || accepted.resources_list_changed.is_some();
+        any.then_some(accepted)
+    }
+
+    /// Hold a `subscriptions/listen` stream open for as long as the client keeps
+    /// the request. This is the 2026-07-28 replacement for pushing to a session:
+    /// the sink is registered against the calling user so a backend-set change
+    /// reaches this client, and deregistered when the request ends.
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
+        let authed = self.bind(context.request_context()).await?;
+        let key = uuid::Uuid::new_v4();
+        self.state
+            .register_subscriber(key, &authed.user_id, context.sink().clone());
+        tracing::debug!(user_id = %authed.user_id, "subscription opened");
+        context.cancelled().await;
+        self.state.unregister_subscriber(key);
+        Ok(())
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -271,6 +308,9 @@ impl ServerHandler for HubProxy {
         server_info.icons = Some(vec![icon]);
 
         let mut info = ServerConfig::default();
+        // The version echoed from `initialize`; a 2026-07-28 peer never gets
+        // here (that revision dropped the handshake) and reads
+        // `supported_protocol_versions` from `server/discover` instead.
         info.protocol_version = ProtocolVersion::LATEST_WITH_INITIALIZE;
         info.capabilities = ServerCapabilities::builder()
             .enable_tools()

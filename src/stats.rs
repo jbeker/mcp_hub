@@ -16,8 +16,12 @@ use crate::{instances, users, AppState};
 pub struct RuntimeStats {
     /// Live global backend-slot usage.
     pub slots: SlotUsage,
-    /// Live count of active `/mcp` Streamable-HTTP sessions.
+    /// Live count of active `/mcp` Streamable-HTTP sessions. Only clients on
+    /// protocol revisions up to 2025-11-25 hold one; a 2026-07-28 client is
+    /// stateless and shows up in `subscriptions` instead, if it opened one.
     pub active_sessions: usize,
+    /// Live count of open `subscriptions/listen` streams.
+    pub subscriptions: usize,
     /// Live pooled-backend usage (backends are shared across a user's
     /// sessions, so `active_sessions` can exceed `pool.users`).
     pub pool: PoolUsage,
@@ -91,6 +95,7 @@ pub async fn gather(state: &AppState) -> RuntimeStats {
     // available_permits() never exceeds total, but saturate defensively.
     let used = total.saturating_sub(state.backend_slots.available_permits());
     let active_sessions = state.session_manager.sessions.read().await.len();
+    let subscriptions = state.subscribers.lock().unwrap().len();
     let (pool_users, pool_backends) = state.backend_pool.counts();
 
     let users = users::list(&state.db).await.unwrap_or_default();
@@ -140,6 +145,7 @@ pub async fn gather(state: &AppState) -> RuntimeStats {
     RuntimeStats {
         slots: SlotUsage { used, total },
         active_sessions,
+        subscriptions,
         pool: PoolUsage {
             users: pool_users,
             backends: pool_backends,

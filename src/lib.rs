@@ -95,7 +95,16 @@ pub struct AppState {
     /// when its backend set changes (e.g. the web Restart button), so it
     /// re-fetches without a manual refresh. In-memory; entries are removed when
     /// the session's `HubProxy` is dropped.
+    ///
+    /// Sessions exist only up to protocol revision 2025-11-25; a client on
+    /// 2026-07-28 opts into the same notifications through
+    /// [`subscribers`](Self::subscribers) instead.
     pub client_peers: Arc<Mutex<HashMap<uuid::Uuid, ClientPeer>>>,
+    /// Open `subscriptions/listen` streams, keyed by an opaque per-subscription
+    /// id. The 2026-07-28 replacement for the session-scoped push above: a
+    /// client holds one long-lived request open and the hub writes change
+    /// notifications into its sink.
+    pub subscribers: Arc<Mutex<HashMap<uuid::Uuid, Subscriber>>>,
     /// Each instance's last connection outcome. In-memory: keep-warm rebuilds
     /// it within a minute of a restart, and reads join it against the DB
     /// instance list (missing entry = "unknown").
@@ -111,6 +120,14 @@ pub struct AppState {
 pub struct ClientPeer {
     pub user_id: String,
     pub peer: Peer<RoleServer>,
+}
+
+/// One client's open `subscriptions/listen` stream. The sink enforces the
+/// filter the client asked for, so the hub can offer every notification it has
+/// and let the SDK drop the ones this subscriber did not opt into.
+pub struct Subscriber {
+    pub user_id: String,
+    pub sink: rmcp::service::SubscriptionSink,
 }
 
 impl AppState {
@@ -148,6 +165,7 @@ impl AppState {
             session_manager: Arc::new(LocalSessionManager::default()),
             reload_epochs: Arc::new(Mutex::new(HashMap::new())),
             client_peers: Arc::new(Mutex::new(HashMap::new())),
+            subscribers: Arc::new(Mutex::new(HashMap::new())),
             config: Arc::new(config),
             db,
         })
@@ -171,6 +189,27 @@ impl AppState {
         self.client_peers.lock().unwrap().remove(&key);
     }
 
+    /// Register an open `subscriptions/listen` stream under an opaque key.
+    pub fn register_subscriber(
+        &self,
+        key: uuid::Uuid,
+        user_id: &str,
+        sink: rmcp::service::SubscriptionSink,
+    ) {
+        self.subscribers.lock().unwrap().insert(
+            key,
+            Subscriber {
+                user_id: user_id.to_string(),
+                sink,
+            },
+        );
+    }
+
+    /// Drop a subscription (its `listen` request ended).
+    pub fn unregister_subscriber(&self, key: uuid::Uuid) {
+        self.subscribers.lock().unwrap().remove(&key);
+    }
+
     /// Push `notifications/tools/list_changed` to every live session belonging to
     /// `user_id`, so a connected (even idle) client re-fetches its tool list. The
     /// hub advertises `tools.listChanged`, so this is the honest fulfilment of
@@ -178,6 +217,7 @@ impl AppState {
     /// the lock and notified from a spawned task; a peer whose transport has
     /// closed is pruned.
     pub fn notify_tools_changed(&self, user_id: &str) {
+        self.notify_subscribers_tools_changed(user_id);
         let targets: Vec<(uuid::Uuid, Peer<RoleServer>)> = self
             .client_peers
             .lock()
@@ -194,6 +234,39 @@ impl AppState {
             for (key, peer) in targets {
                 if let Err(e) = peer.notify_tool_list_changed().await {
                     tracing::debug!(error = %e, "tools/list_changed send failed; pruning peer");
+                    registry.lock().unwrap().remove(&key);
+                }
+            }
+        });
+    }
+
+    /// The `subscriptions/listen` counterpart of
+    /// [`notify_tools_changed`](Self::notify_tools_changed), for clients on
+    /// 2026-07-28, where there is no session to push to. Each sink enforces the
+    /// filter its client asked for, so offering the notification to every one of
+    /// the user's subscriptions is safe. Same best-effort contract: a closed
+    /// subscription is pruned.
+    fn notify_subscribers_tools_changed(&self, user_id: &str) {
+        let targets: Vec<(uuid::Uuid, rmcp::service::SubscriptionSink)> = self
+            .subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| s.user_id == user_id)
+            .map(|(k, s)| (*k, s.sink.clone()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let registry = self.subscribers.clone();
+        tokio::spawn(async move {
+            for (key, sink) in targets {
+                let note = rmcp::model::ToolListChangedNotification::default();
+                if let Err(e) = sink
+                    .send(rmcp::model::ServerNotification::ToolListChangedNotification(note))
+                    .await
+                {
+                    tracing::debug!(error = %e, "tools/list_changed send failed; pruning subscription");
                     registry.lock().unwrap().remove(&key);
                 }
             }

@@ -2552,3 +2552,107 @@ async fn negotiates_the_newest_initialize_revision() {
     assert_eq!(version, rmcp::model::ProtocolVersion::V_2025_11_25);
     let _ = client.cancel().await;
 }
+
+/// Connect the way a 2026-07-28 client does: `server/discover` instead of
+/// `initialize`, no session, per-request protocol metadata. The hub must serve
+/// the same aggregate view, and its list results must carry the freshness hints
+/// that revision requires (the SDK strips them for older peers).
+#[tokio::test]
+async fn serves_stateless_clients_on_the_2026_revision() {
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend().await;
+    let config = StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp/g"))
+        .auth_header(group_token(&state, &base, &user_id, "client"));
+    let client = rmcp::service::serve_client_with_lifecycle(
+        (),
+        StreamableHttpClientTransport::from_config(config),
+        rmcp::service::ClientLifecycleMode::Discover {
+            preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .expect("stateless client should connect");
+
+    let version = client
+        .peer_info()
+        .as_deref()
+        .map(|i| i.protocol_version.clone())
+        .expect("server peer info");
+    assert_eq!(version, rmcp::model::ProtocolVersion::V_2026_07_28);
+
+    let tools = client.list_tools(None).await.unwrap();
+    assert!(tools.tools.iter().any(|t| t.name.as_ref() == "mock__echo"));
+    assert!(tools.ttl_ms.is_some_and(|ms| ms > 0), "{:?}", tools.ttl_ms);
+    assert_eq!(tools.cache_scope, Some(rmcp::model::CacheScope::Private));
+
+    // And a tool call still round-trips without a session to hang it on.
+    let result = client
+        .call_tool({
+            let mut p = CallToolRequestParams::new("mock__echo");
+            p.arguments = args(serde_json::json!({"msg": "stateless"}));
+            p
+        })
+        .await
+        .unwrap();
+    let text = result.content[0].as_text().unwrap().text.clone();
+    assert_eq!(text, "stateless");
+
+    let _ = client.cancel().await;
+}
+
+/// A stateless client has no session to push to, so it opts into change
+/// notifications with `subscriptions/listen`. Restarting a backend must reach it
+/// through that stream.
+#[tokio::test]
+async fn subscriptions_deliver_tool_list_changes() {
+    let (base, state, user_id, inst_id) = hub_with_mock_backend().await;
+    let config = StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp/g"))
+        .auth_header(group_token(&state, &base, &user_id, "client"));
+    let client = rmcp::service::serve_client_with_lifecycle(
+        (),
+        StreamableHttpClientTransport::from_config(config),
+        rmcp::service::ClientLifecycleMode::Discover {
+            preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .expect("stateless client should connect");
+
+    let mut subscription = client
+        .peer()
+        .listen(
+            rmcp::model::SubscriptionFilter::builder()
+                .tools_list_changed()
+                .build(),
+        )
+        .await
+        .expect("hub should accept a tools/list_changed subscription");
+
+    // The SDK acknowledges the subscription before handing it to the hub, so
+    // the client can be listening a moment before the hub has registered the
+    // sink. Wait for the registration rather than racing it.
+    for _ in 0..100 {
+        if !state.subscribers.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // The web Restart button's effect: bump the backend and tell the owner's
+    // clients to re-list.
+    state.restart_backend(&inst_id, &user_id);
+
+    let note = tokio::time::timeout(std::time::Duration::from_secs(5), subscription.next())
+        .await
+        .expect("notification should arrive")
+        .expect("subscription should stay open")
+        .expect("subscription should not end");
+    assert!(
+        matches!(
+            note,
+            rmcp::model::ServerNotification::ToolListChangedNotification(_)
+        ),
+        "unexpected notification: {note:?}"
+    );
+
+    let _ = client.cancel().await;
+}

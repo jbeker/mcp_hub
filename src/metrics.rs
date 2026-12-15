@@ -295,11 +295,18 @@ pub async fn endpoint(State(state): State<AppState>, headers: HeaderMap) -> Resp
          mcp_hub_backend_slots_total {}\n\
          # TYPE mcp_hub_active_sessions gauge\n\
          mcp_hub_active_sessions {}\n\
+         # TYPE mcp_hub_subscriptions gauge\n\
+         mcp_hub_subscriptions {}\n\
          # TYPE mcp_hub_pool_users gauge\n\
          mcp_hub_pool_users {}\n\
          # TYPE mcp_hub_pool_backends gauge\n\
          mcp_hub_pool_backends {}\n",
-        s.slots.used, s.slots.total, s.active_sessions, s.pool.users, s.pool.backends
+        s.slots.used,
+        s.slots.total,
+        s.active_sessions,
+        s.subscriptions,
+        s.pool.users,
+        s.pool.backends
     );
     out.push_str("# TYPE mcp_hub_instance_up gauge\n");
     for i in &s.instances {

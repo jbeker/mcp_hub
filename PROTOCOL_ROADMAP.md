@@ -5,11 +5,15 @@ Written 2026-12-15 against spec revision **2026-07-28** and `rmcp` 3.14.0.
 
 ## Where the hub stands
 
-`Cargo.toml` pins `rmcp = "2"` (resolved: 2.1.0). Its `ProtocolVersion::default()`
-is **2025-11-25**, which is what `HubProxy::get_info` advertises. The hub declares
-tools, resources, prompts and their `list_changed` notifications, and connects to
-backends with `serve_client((), transport)` — the unit handler, which declares no
-client capabilities, so backends cannot reach the user through the hub at all.
+`Cargo.toml` pins `rmcp = "3"` (resolved 3.14.0). The hub serves both lifecycles:
+`initialize` clients negotiate 2025-11-25 and get a session, `server/discover`
+clients get 2026-07-28 served statelessly. It declares tools, resources, prompts
+and their `list_changed` notifications, and accepts `subscriptions/listen` for
+the stateless equivalent.
+
+Toward backends the hub is still a 2025-11-25 `initialize` client, and the
+handler it gives them relays progress but declares no client capabilities — so a
+backend cannot yet ask the user anything through the hub (item 3).
 
 The 2026-07-28 revision is the largest change since authorization landed. It
 removes `initialize`, `Mcp-Session-Id`, server-to-client requests, the HTTP GET
@@ -38,14 +42,9 @@ Each item here works on 2025-11-25, so none of it waited on the SDK upgrade.
 - **`_meta` passthrough** on tool calls, so OpenTelemetry `traceparent` and
   friends survive the hop to the backend. *(`src/proxy/backend.rs`)*
 
-Deferred to item 4, with reasons:
-
-- **`ttlMs` / `cacheScope` on list results.** 2025-11-25 has no field for them,
-  and `rmcp` 2.x cannot express them. Worth real latency on a 457-tool list, so
-  this is the first thing to add once the hub speaks 2026-07-28.
-- **Resource-not-found `-32602`.** 2025-11-25 specifies `-32002`; changing it now
-  would deviate from the revision the hub negotiates. Make it conditional on the
-  negotiated version during the upgrade.
+Both items deferred to item 4 landed with it: list results now carry `ttlMs` and
+`cacheScope: private`, and resource-not-found renumbers to `-32602`. The SDK
+applies each per negotiated revision, so an older peer still sees the old shape.
 
 ## 2. OAuth authorization-server updates — *done 2026-12-15*
 
@@ -86,28 +85,37 @@ forward that almost verbatim, correlating retries through its own `requestState`
 Claude supports elicitation in Claude Code and in connectors, but only on
 2026-07-28 — so this waits on item 4.
 
-## 4. Upgrade `rmcp` 2.1 → 3.x and negotiate 2026-07-28
+## 4. Upgrade `rmcp` 2.1 → 3.x and negotiate 2026-07-28 — *done 2026-12-15*
 
-Gates items 3 and 5, and the largest piece of work. What it touches:
+The hub runs on `rmcp` 3.14 and serves both lifecycles: a client that sends
+`initialize` gets a session on 2025-11-25 as before, and a client that calls
+`server/discover` gets 2026-07-28 served statelessly. What it took:
 
-- `HubProxy` binds a user per session (`bound`, `session_key`, `client_peers`).
-  With protocol sessions gone, identity comes from the bearer token on every
-  request — which it already does — but the per-session caching and the client
-  peer registry need rethinking.
-- The `tools/list_changed` push to idle clients (`AppState::notify_tools_changed`,
-  `src/lib.rs`) relies on a long-lived server-to-client stream. That becomes
-  `subscriptions/listen`, with explicit client opt-in.
-- The `transport-streamable-http-server-session` feature, `Mcp-Session-Id`
-  handling and SSE resumability all go away. A broken stream now means the client
-  re-issues the request with a fresh id.
-- Outbound requests to backends must carry `Mcp-Method` / `Mcp-Name` headers and
-  per-request `_meta`.
-- `server/discover` becomes mandatory for the hub to implement.
+- **Nothing for `server/discover`** — the SDK derives it from
+  `supported_protocol_versions` and `get_info`.
+- **`subscriptions/listen`**, which replaces pushing to a session.
+  `accepted_subscription_filter` accepts the three list-changed streams the hub
+  advertises (never per-resource subscriptions, which it has never supported),
+  and `listen` registers the subscription's sink against the calling user until
+  the request ends. `notify_tools_changed` now fans out to both sessions and
+  subscriptions. *(`src/proxy/server.rs`, `src/lib.rs`)*
+- **Not binding a session where there is none.** A stateless request gets a
+  fresh handler, so the per-session notification peer and the `mcp.bind` audit
+  row — one per request — are recorded only for session-based revisions.
+- **Observability**: `subscriptions` joins `active_sessions` in runtime stats
+  and `/metrics`, since a 2026-07-28 client never appears in the latter.
 
-Keep 2025-11-25 working alongside it in both directions: Anthropic's connector
-docs still cite the 2025-03-26 / 06-18 / 11-25 authorization specs for the hosted
-client, and many backends will speak only the older revision. `rmcp` 3.x keeps
-`LATEST_WITH_INITIALIZE` for exactly this.
+Still open from the original plan:
+
+- The hub's own client connections to backends still use the `initialize`
+  lifecycle. Moving them to `Discover`/`Auto` is what item 3 needs, and brings
+  its own risk: the auto-probe waits on a backend that answers neither way.
+- Pagination, `Mcp-Method`/`Mcp-Name` on outbound requests, and the Tasks
+  extension remain untouched.
+
+Both lifecycles stay supported in parallel: Anthropic's connector docs still cite
+the 2025-03-26 / 06-18 / 11-25 authorization specs for the hosted client, and many
+backends speak only the older revision.
 
 ## 5. Tasks extension (`io.modelcontextprotocol/tasks`)
 
