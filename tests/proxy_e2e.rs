@@ -3050,3 +3050,95 @@ async fn promoted_calls_report_progress_as_task_status() {
 
     let _ = client.cancel().await;
 }
+
+/// Reading a task is reading the output of the call it runs, so a credential
+/// denied that backend must not be able to read the task either — even though
+/// the task belongs to the same account.
+#[tokio::test]
+async fn denied_credentials_cannot_read_a_backends_task() {
+    let limits = Limits {
+        task_promote_secs: 1,
+        ..Limits::default()
+    };
+    let (base, state, user_id, inst_id) = hub_with_mock_backend_limits(limits).await;
+
+    // One client makes the call, another is denied this backend entirely.
+    let allowed = connect_task_client(&base, group_token(&state, &base, &user_id, "allowed")).await;
+    mcp_hub::access::set_denials(
+        &state.db,
+        &user_id,
+        mcp_hub::access::OAUTH,
+        "denied",
+        &[inst_id],
+    )
+    .await
+    .unwrap();
+    let denied = connect_task_client(&base, group_token(&state, &base, &user_id, "denied")).await;
+
+    let mut params = CallToolRequestParams::new("mock__sleep");
+    params.arguments = args(serde_json::json!({"ms": 3000}));
+    let response = allowed.call_tool_once(params).await.unwrap();
+    let rmcp::model::CallToolResponse::Task(handle) = response else {
+        panic!("expected a task handle");
+    };
+    let task_id = handle.task.task_id.clone();
+
+    let peeked = denied
+        .peer()
+        .get_task(rmcp::model::GetTaskParams::new(task_id.clone()))
+        .await;
+    assert!(
+        peeked.is_err(),
+        "a credential denied the backend must not read its task"
+    );
+    // Cancelling it is just as off-limits.
+    assert!(denied
+        .peer()
+        .cancel_task(rmcp::model::CancelTaskParams::new(task_id.clone()))
+        .await
+        .is_err());
+    // The client that made the call still has it.
+    assert!(allowed
+        .peer()
+        .get_task(rmcp::model::GetTaskParams::new(task_id))
+        .await
+        .is_ok());
+
+    let _ = denied.cancel().await;
+    let _ = allowed.cancel().await;
+}
+
+/// Past the per-account task ceiling a long call is not promoted: the caller
+/// waits for it as before rather than leaving more work running behind it.
+#[tokio::test]
+async fn task_ceiling_stops_promotion() {
+    let limits = Limits {
+        task_promote_secs: 1,
+        max_tasks_per_user: 1,
+        ..Limits::default()
+    };
+    let (base, state, user_id, _inst_id) = hub_with_mock_backend_limits(limits).await;
+    let client = connect_task_client(&base, group_token(&state, &base, &user_id, "client")).await;
+
+    let slow = |ms: u64| {
+        let mut params = CallToolRequestParams::new("mock__sleep");
+        params.arguments = args(serde_json::json!({ "ms": ms }));
+        params
+    };
+
+    // The first long call fills the single slot.
+    let first = client.call_tool_once(slow(4000)).await.unwrap();
+    assert!(
+        matches!(first, rmcp::model::CallToolResponse::Task(_)),
+        "first long call should promote: {first:?}"
+    );
+
+    // The second waits it out and answers inline.
+    let second = client.call_tool_once(slow(1500)).await.unwrap();
+    let rmcp::model::CallToolResponse::Complete(result) = second else {
+        panic!("expected an inline result at the ceiling, got {second:?}");
+    };
+    assert_eq!(result.content[0].as_text().unwrap().text, "slept");
+
+    let _ = client.cancel().await;
+}

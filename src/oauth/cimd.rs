@@ -10,6 +10,8 @@
 //! the hub fetches:
 //!
 //! * the SSRF guard that covers user-configured backends covers this fetch too,
+//!   and unconditionally: unlike a backend, a metadata document is published on
+//!   the public internet, so a private address is never legitimate here,
 //! * redirects are refused, so the document comes from the identifier itself,
 //! * the body is capped and the request is time-boxed,
 //! * the document's own `client_id` must equal the URL exactly, and
@@ -79,7 +81,7 @@ pub async fn resolve(state: &AppState, client_id: &str) -> Result<store::Client,
         ));
     }
 
-    let doc = fetch(state, client_id).await?;
+    let doc = fetch(client_id).await?;
     let redirect_uris = validate(client_id, &doc)?;
 
     let mut metadata = doc;
@@ -97,10 +99,14 @@ pub async fn resolve(state: &AppState, client_id: &str) -> Result<store::Client,
 }
 
 /// GET the document, refusing redirects and anything oversized.
-async fn fetch(state: &AppState, url: &str) -> Result<serde_json::Value, OAuthError> {
-    // The same guard user-configured backend URLs go through: with the SSRF
-    // guard on, a client_id that resolves to a private address is refused.
-    crate::instances::check_backend_host(url, state.config.block_private_backend_ips)
+async fn fetch(url: &str) -> Result<serde_json::Value, OAuthError> {
+    // The guard user-configured backend URLs go through, but always on rather
+    // than following `HUB_BLOCK_PRIVATE_BACKEND_IPS`: a user's own backend may
+    // legitimately sit on the LAN, which is why that setting exists and is
+    // usually off, while a client metadata document is by definition published
+    // on the public internet. A `client_id` resolving to a private address is
+    // someone using the hub to reach inside the network it runs in.
+    crate::instances::check_backend_host(url, true)
         .map_err(|e| invalid(format!("client_id is not fetchable: {e}")))?;
 
     let client = reqwest::Client::builder()

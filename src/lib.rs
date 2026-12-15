@@ -84,10 +84,10 @@ pub struct AppState {
     /// promotion deadline, keyed by task id. In-memory, like sessions: a hub
     /// restart loses in-flight tasks, whose work is gone with it anyway.
     pub tasks: Arc<rmcp::task_manager::TaskManager>,
-    /// Which account each live task belongs to. The task manager has no notion
-    /// of users, so the hub keeps the mapping and refuses `tasks/get` for a task
-    /// the caller did not create — a task id is a bearer handle otherwise.
-    pub task_owners: Arc<Mutex<HashMap<String, String>>>,
+    /// Who each live task belongs to, and which backend it is running against.
+    /// The task manager has no notion of users or access control, so the hub
+    /// keeps the mapping: a task id is a bearer handle otherwise.
+    pub task_owners: Arc<Mutex<HashMap<String, TaskOwner>>>,
     /// Seals the `requestState` the hub hands a client when a backend asks for
     /// input mid-call (MRTR, SEP-2322), so the retry can be matched back to the
     /// backend round it belongs to without the hub keeping that state itself.
@@ -134,6 +134,16 @@ pub struct AppState {
 pub struct ClientPeer {
     pub user_id: String,
     pub peer: Peer<RoleServer>,
+}
+
+/// What a task is attached to, for deciding who may read it.
+pub struct TaskOwner {
+    pub user_id: String,
+    /// The backend the promoted call runs against, if any (a promoted
+    /// management call has none). Reading a task's result is reading that
+    /// backend's output, so a credential denied the backend must not be able to
+    /// read the task either.
+    pub instance_id: Option<String>,
 }
 
 /// One client's open `subscriptions/listen` stream. The sink enforces the
@@ -229,22 +239,31 @@ impl AppState {
         self.subscribers.lock().unwrap().remove(&key);
     }
 
-    /// Record which account a newly created task belongs to, pruning any
-    /// mappings whose task the manager has already expired.
-    pub fn register_task_owner(&self, task_id: &str, user_id: &str) {
+    /// Record what a newly created task is attached to, pruning any mappings
+    /// whose task the manager has already expired.
+    pub fn register_task_owner(&self, task_id: &str, owner: TaskOwner) {
         let mut owners = self.task_owners.lock().unwrap();
         owners.retain(|id, _| self.tasks.get_task(id).is_ok());
-        owners.insert(task_id.to_string(), user_id.to_string());
+        owners.insert(task_id.to_string(), owner);
     }
 
-    /// Whether `user_id` created `task_id`. A task the hub no longer knows is
-    /// not owned by anyone, which reads the same as "unknown task" to a caller.
-    pub fn owns_task(&self, task_id: &str, user_id: &str) -> bool {
+    /// What `task_id` is attached to, if the hub still knows it. A task it has
+    /// forgotten is owned by nobody, which reads the same as "unknown task".
+    pub fn task_owner(&self, task_id: &str) -> Option<(String, Option<String>)> {
         self.task_owners
             .lock()
             .unwrap()
             .get(task_id)
-            .is_some_and(|owner| owner == user_id)
+            .map(|owner| (owner.user_id.clone(), owner.instance_id.clone()))
+    }
+
+    /// How many live tasks an account holds, against the per-user ceiling.
+    pub fn live_tasks_for(&self, user_id: &str) -> usize {
+        let owners = self.task_owners.lock().unwrap();
+        owners
+            .iter()
+            .filter(|(id, owner)| owner.user_id == user_id && self.tasks.get_task(id).is_ok())
+            .count()
     }
 
     /// Push `notifications/tools/list_changed` to every live session belonging to

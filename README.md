@@ -93,6 +93,7 @@ All configuration is via environment variables:
 | `HUB_MAX_RESPONSE_MB` | no | `0` (uncapped) | Cap on a single backend response's serialized size. |
 | `HUB_TASK_PROMOTE_SECS` | no | `30` | A tool call still running after this long is handed back as a **task** the client polls, so it can outlive the client's own call timeout (240s on claude.ai). Only for clients that support the tasks extension; everyone else waits as before. `0` disables promotion. |
 | `HUB_TASK_TTL_SECS` | no | `1800` | How long a promoted task is retained, running or finished. A task still running at expiry is marked failed, so this is the ceiling on a promoted call. |
+| `HUB_MAX_TASKS_PER_USER` | no | `32` | Most live tasks one account may hold. A promoted call needs no client waiting on it, so this bounds how much work a client can leave running behind it. At the ceiling a long call is simply not promoted — the caller waits for it instead. `0` = unlimited. |
 
 ## Connecting a client
 

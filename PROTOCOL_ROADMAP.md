@@ -152,10 +152,14 @@ untouched, so nothing pays for the feature except the calls that need it.
   surfaces it through `tasks/get` and takes the answer from `tasks/update`,
   which is a better fit than item 3's sealed `requestState` — the task holds the
   round's state server-side, so nothing needs sealing.
-- **Tasks belong to an account.** The task manager has no notion of users, so
-  the hub keys each task to its creator and answers `tasks/get` for anyone
-  else exactly as it would for a task that never existed. A task id is a bearer
-  handle otherwise.
+- **Tasks stay inside the access boundary.** The task manager has no notion of
+  users or access control, so the hub records what each task is attached to and
+  answers `tasks/get` as it would for a task that never existed unless the
+  caller's account owns it *and* the caller's credential is allowed the backend
+  the call runs against. Reading a task is reading that backend's output.
+- **Bounded per account** (`HUB_MAX_TASKS_PER_USER`). A promoted call needs no
+  client waiting on it, which removes the backpressure an open request used to
+  provide; at the ceiling a long call is not promoted and the caller waits.
 - **Only clients that declared the extension** are handed tasks; everyone else
   waits for the call under `HUB_BACKEND_CALL_TIMEOUT_SECS` as before.
 

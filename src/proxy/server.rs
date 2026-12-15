@@ -197,7 +197,7 @@ impl HubProxy {
         label: &str,
     ) -> Promotion<T> {
         let deadline = self.state.config.limits.task_promote_secs;
-        if deadline == 0 || !Self::supports_tasks(context) {
+        if deadline == 0 || !Self::supports_tasks(context) || self.tasks_are_full(context).await {
             return Promotion::Finished(self.with_call_timeout(label, call).await);
         }
         let mut call: PendingCall<T> = Box::pin(call);
@@ -221,12 +221,14 @@ impl HubProxy {
     ) -> Result<CallToolResponse, McpError> {
         let state = self.state.clone();
         let status = format!("{} is still running", promoted.tool);
+        let instance_id = promoted.backend.instance_id.clone();
         self.promote_future(
             move |task_context| {
                 promoted.progress.redirect_to_task(task_context.clone());
                 Box::pin(run_promoted(state, promoted, call, task_context))
             },
             status,
+            Some(instance_id),
             context,
         )
         .await
@@ -239,6 +241,7 @@ impl HubProxy {
         &self,
         make_future: F,
         status_message: String,
+        instance_id: Option<String>,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError>
     where
@@ -250,7 +253,13 @@ impl HubProxy {
             .with_poll_interval_ms(rmcp::task_manager::DEFAULT_POLL_INTERVAL_MS)
             .with_status_message(status_message);
         let task = self.state.tasks.spawn(options, make_future);
-        self.state.register_task_owner(&task.task_id, &user_id);
+        self.state.register_task_owner(
+            &task.task_id,
+            crate::TaskOwner {
+                user_id,
+                instance_id,
+            },
+        );
         tracing::info!(
             task_id = %task.task_id,
             "call outran the promotion deadline; handed back as a task"
@@ -260,16 +269,57 @@ impl HubProxy {
         )))
     }
 
-    /// Reject a task the caller does not own, with the same error the task
-    /// manager gives for one that never existed.
-    fn require_task_owner(&self, task_id: &str, user_id: &str) -> Result<(), McpError> {
-        if self.state.owns_task(task_id, user_id) {
-            return Ok(());
+    /// Whether the caller already holds as many live tasks as it may. At the
+    /// ceiling a long call is not promoted: the caller waits for it under the
+    /// usual timeout rather than being handed another background job, so the
+    /// limit costs nothing but a slow answer.
+    async fn tasks_are_full(&self, context: &RequestContext<RoleServer>) -> bool {
+        let ceiling = self.state.config.limits.max_tasks_per_user;
+        if ceiling == 0 {
+            return false;
         }
-        Err(McpError::invalid_params(
-            format!("unknown task: {task_id}"),
-            None,
-        ))
+        let Ok(user_id) = Self::authed(context).map(|a| a.user_id) else {
+            return true;
+        };
+        let live = self.state.live_tasks_for(&user_id);
+        if live >= ceiling {
+            tracing::warn!(
+                user_id = %user_id,
+                live,
+                ceiling,
+                "not promoting: account is at its task ceiling"
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Decide whether this request may touch a task, with the same error the
+    /// task manager gives for one that never existed — an id must not reveal
+    /// that someone else's task exists.
+    ///
+    /// Two conditions, because reading a task is reading the result of the call
+    /// it is running: the task belongs to the calling account, *and* the calling
+    /// credential is not denied the backend the call runs against. Otherwise a
+    /// client restricted from a server could read that server's output out of a
+    /// task another of the user's clients created.
+    async fn require_task_access(
+        &self,
+        task_id: &str,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let unknown = || McpError::invalid_params(format!("unknown task: {task_id}"), None);
+        let user_id = self.bind(context).await?.user_id;
+        let (owner, instance_id) = self.state.task_owner(task_id).ok_or_else(unknown)?;
+        if owner != user_id {
+            return Err(unknown());
+        }
+        if let Some(instance_id) = instance_id {
+            if self.denied_instances(context).await.contains(&instance_id) {
+                return Err(unknown());
+            }
+        }
+        Ok(())
     }
 
     /// What a multi round-trip call's state is bound to: the account and the
@@ -622,8 +672,7 @@ impl ServerHandler for HubProxy {
         request: GetTaskParams,
         context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
-        let user_id = self.bind(&context).await?.user_id;
-        self.require_task_owner(&request.task_id, &user_id)?;
+        self.require_task_access(&request.task_id, &context).await?;
         Ok(GetTaskResult::new(
             self.state.tasks.get_task(&request.task_id)?,
         ))
@@ -636,8 +685,7 @@ impl ServerHandler for HubProxy {
         request: UpdateTaskParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        let user_id = self.bind(&context).await?.user_id;
-        self.require_task_owner(&request.task_id, &user_id)?;
+        self.require_task_access(&request.task_id, &context).await?;
         self.state
             .tasks
             .update_task(&request.task_id, request.input_responses)
@@ -650,8 +698,7 @@ impl ServerHandler for HubProxy {
         request: CancelTaskParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        let user_id = self.bind(&context).await?.user_id;
-        self.require_task_owner(&request.task_id, &user_id)?;
+        self.require_task_access(&request.task_id, &context).await?;
         self.state.tasks.cancel_task(&request.task_id)
     }
 
@@ -819,6 +866,9 @@ impl ServerHandler for HubProxy {
                                     Box::pin(run_promoted_management(state, user, op, t0, dispatch))
                                 },
                                 status,
+                                // A management call runs in the hub, not against
+                                // a backend, so there is no denial to re-check.
+                                None,
                                 &context,
                             )
                             .await;

@@ -145,6 +145,12 @@ pub struct Limits {
     /// (`HUB_TASK_TTL_SECS`). A task still running at expiry is marked failed,
     /// so this is also the ceiling on a promoted call.
     pub task_ttl_secs: u64,
+    /// Most live tasks one account may hold (`HUB_MAX_TASKS_PER_USER`); 0 =
+    /// unlimited. A promoted call no longer needs a client waiting on it, so
+    /// without a ceiling a client could leave unbounded work running behind it.
+    /// Past the ceiling a long call simply is not promoted, and the caller waits
+    /// for it as it would have before.
+    pub max_tasks_per_user: usize,
 }
 
 impl Default for Limits {
@@ -160,6 +166,7 @@ impl Default for Limits {
             max_response_mb: 0,
             task_promote_secs: 30,
             task_ttl_secs: 1800,
+            max_tasks_per_user: 32,
         }
     }
 }
@@ -230,6 +237,9 @@ impl Config {
         }
         if let Some(v) = opt_parse("HUB_TASK_TTL_SECS")? {
             limits.task_ttl_secs = v;
+        }
+        if let Some(v) = opt_parse("HUB_MAX_TASKS_PER_USER")? {
+            limits.max_tasks_per_user = v;
         }
 
         // A value of 0 means "leave this limit untouched", same as unset.
