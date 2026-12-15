@@ -1542,6 +1542,7 @@ dependencies = [
  "libc",
  "p256",
  "rand 0.8.6",
+ "reqwest",
  "rmcp",
  "schemars",
  "serde",

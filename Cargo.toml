@@ -70,6 +70,10 @@ rmcp = { version = "2", features = [
     "reqwest",
 ] }
 
+# Fetching OAuth Client ID Metadata Documents. Already in the tree via rmcp's
+# http client; named here because the hub calls it directly.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+
 # Misc
 futures = "0.3"
 uuid = { version = "1", features = ["v4", "serde"] }

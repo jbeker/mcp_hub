@@ -81,7 +81,11 @@ fn resource_group_slug(
     }
 }
 
-fn redirect_with(redirect_uri: &str, params: &[(&str, &str)]) -> Response {
+/// Build a redirect back to the client, carrying `iss` (RFC 9207) alongside the
+/// given parameters. Clients validate the issuer on every authorization
+/// response — Claude Code's current runtime fails the flow when it is missing or
+/// unexpected — so it goes on success and error responses alike.
+fn redirect_with(redirect_uri: &str, issuer: &str, params: &[(&str, &str)]) -> Response {
     match url::Url::parse(redirect_uri) {
         Ok(mut url) => {
             {
@@ -89,11 +93,22 @@ fn redirect_with(redirect_uri: &str, params: &[(&str, &str)]) -> Response {
                 for (k, v) in params {
                     qp.append_pair(k, v);
                 }
+                qp.append_pair("iss", issuer);
             }
             Redirect::to(url.as_str()).into_response()
         }
         Err(_) => error_page("invalid redirect_uri"),
     }
+}
+
+/// Send an unauthenticated visitor to sign in, returning to this exact
+/// authorization request afterwards.
+fn login_redirect(raw: Option<String>) -> Response {
+    let next = match raw {
+        Some(r) => format!("/authorize?{r}"),
+        None => "/authorize".to_string(),
+    };
+    Redirect::to(&format!("/login?next={}", urlencode(&next))).into_response()
 }
 
 /// `GET /authorize`
@@ -104,12 +119,28 @@ pub async fn authorize(
     Query(q): Query<AuthorizeQuery>,
     RawQuery(raw): RawQuery,
 ) -> Response {
+    let issuer = state.config.base_url.clone();
     // The client + redirect_uri must be validated before we trust the
     // redirect_uri enough to bounce errors back to it.
-    let client = match store::get_client(&state.db, &q.client_id).await {
-        Ok(Some(c)) => c,
-        Ok(None) => return error_page("unknown client_id"),
-        Err(e) => return crate::oauth::OAuthError::from(e).into_response(),
+    //
+    // A URL client_id (CIMD) makes the hub fetch that URL, so it is resolved
+    // only for a signed-in human — an anonymous visitor is sent to log in first
+    // and the request replayed afterwards. A registered client_id needs no
+    // fetch and keeps reporting its errors on the page.
+    let client = if crate::oauth::cimd::is_metadata_url(&q.client_id) {
+        if user.is_none() {
+            return login_redirect(raw);
+        }
+        match crate::oauth::cimd::resolve(&state, &q.client_id).await {
+            Ok(c) => c,
+            Err(e) => return error_page(&e.description),
+        }
+    } else {
+        match store::get_client(&state.db, &q.client_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return error_page("unknown client_id"),
+            Err(e) => return crate::oauth::OAuthError::from(e).into_response(),
+        }
     };
     if !client.redirect_uris.iter().any(|u| u == &q.redirect_uri) {
         return error_page("redirect_uri is not registered for this client");
@@ -120,12 +151,14 @@ pub async fn authorize(
     if q.response_type != "code" {
         return redirect_with(
             &q.redirect_uri,
+            &issuer,
             &[("error", "unsupported_response_type"), ("state", st)],
         );
     }
     if q.code_challenge_method.as_deref().unwrap_or("S256") != "S256" {
         return redirect_with(
             &q.redirect_uri,
+            &issuer,
             &[
                 ("error", "invalid_request"),
                 ("error_description", "only S256 PKCE is supported"),
@@ -136,6 +169,7 @@ pub async fn authorize(
     if q.code_challenge.is_empty() {
         return redirect_with(
             &q.redirect_uri,
+            &issuer,
             &[
                 ("error", "invalid_request"),
                 ("error_description", "code_challenge is required"),
@@ -153,6 +187,7 @@ pub async fn authorize(
             Err(()) => {
                 return redirect_with(
                     &q.redirect_uri,
+                    &issuer,
                     &[("error", "invalid_target"), ("state", st)],
                 );
             }
@@ -161,12 +196,7 @@ pub async fn authorize(
 
     // Require an authenticated human; otherwise send them to log in and return.
     let Some(user) = user else {
-        let next = match raw {
-            Some(r) => format!("/authorize?{r}"),
-            None => "/authorize".to_string(),
-        };
-        let login = format!("/login?next={}", urlencode(&next));
-        return Redirect::to(&login).into_response();
+        return login_redirect(raw);
     };
 
     // A group resource must name one of *this user's* groups. Failing here —
@@ -177,6 +207,7 @@ pub async fn authorize(
             _ => {
                 return redirect_with(
                     &q.redirect_uri,
+                    &issuer,
                     &[("error", "invalid_target"), ("state", st)],
                 );
             }
@@ -202,11 +233,22 @@ pub async fn authorize(
         .filter(|s| !s.is_empty())
         .unwrap_or(&q.client_id)
         .to_string();
+    // Every client names itself, so the name is only ever a claim. For a URL
+    // client_id the hub can at least say which origin served that claim, which
+    // is the part an approving user can actually judge.
+    let claimed_by = crate::oauth::cimd::is_metadata_url(&q.client_id)
+        .then(|| {
+            url::Url::parse(&q.client_id)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+        })
+        .flatten();
     let csrf = crate::auth::session::csrf_field(&jar, &state.config.master_key);
     (
         jar,
         Html(consent_html(
             &client_name,
+            claimed_by.as_deref(),
             &pending.scope,
             &user.handle,
             &csrf,
@@ -265,6 +307,7 @@ pub async fn decision(
             jar,
             redirect_with(
                 &pending.redirect_uri,
+                &state.config.base_url,
                 &[("error", "access_denied"), ("state", st)],
             ),
         )
@@ -298,7 +341,11 @@ pub async fn decision(
     if !st.is_empty() {
         params.push(("state", st));
     }
-    (jar, redirect_with(&pending.redirect_uri, &params)).into_response()
+    (
+        jar,
+        redirect_with(&pending.redirect_uri, &state.config.base_url, &params),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -342,7 +389,21 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn consent_html(client_name: &str, scope: &str, handle: &str, csrf: &str) -> String {
+fn consent_html(
+    client_name: &str,
+    claimed_by: Option<&str>,
+    scope: &str,
+    handle: &str,
+    csrf: &str,
+) -> String {
+    let origin = match claimed_by {
+        Some(host) => format!(
+            "<p class=\"muted\">Identified by a metadata document served from \
+             <code>{}</code>. The name above is that document's own claim.</p>",
+            esc(host)
+        ),
+        None => String::new(),
+    };
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -351,6 +412,7 @@ fn consent_html(client_name: &str, scope: &str, handle: &str, csrf: &str) -> Str
 <body><main class="card">
   <h1>Authorize access</h1>
   <p><strong>{client}</strong> wants to connect to your MCP Hub as <strong>{handle}</strong>.</p>
+  {origin}
   <p class="muted">Requested scope: <code>{scope}</code></p>
   <form method="post" action="/authorize/decision">
     {csrf}
@@ -360,6 +422,7 @@ fn consent_html(client_name: &str, scope: &str, handle: &str, csrf: &str) -> Str
 </main></body></html>"#,
         csrf = csrf,
         client = esc(client_name),
+        origin = origin,
         handle = esc(handle),
         scope = esc(scope),
     )

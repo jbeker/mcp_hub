@@ -14,11 +14,18 @@ pub async fn authorization_server(State(state): State<AppState>) -> Json<serde_j
         "token_endpoint": format!("{base}/token"),
         "registration_endpoint": format!("{base}/register"),
         "jwks_uri": format!("{base}/.well-known/jwks.json"),
-        "scopes_supported": ["mcp"],
+        // `offline_access` is advertised because Claude asks for it only when the
+        // metadata lists it; the hub issues refresh tokens either way.
+        "scopes_supported": ["mcp", "offline_access"],
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
+        // Clients may identify themselves with an HTTPS URL serving a client
+        // metadata document instead of registering (MCP 2026-07-28 prefers this
+        // over Dynamic Client Registration, which stays available above).
+        "client_id_metadata_document_supported": true,
+        "authorization_response_iss_parameter_supported": true,
     }))
 }
 

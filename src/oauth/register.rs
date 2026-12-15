@@ -28,6 +28,11 @@ pub struct RegistrationRequest {
     pub client_name: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
+    /// OIDC application type (SEP-837 requires clients to send it). The hub is
+    /// not an OIDC server and puts no redirect-URI constraints on it, but it is
+    /// recorded and echoed so a client can see what it registered as.
+    #[serde(default)]
+    pub application_type: Option<String>,
 }
 
 /// `POST /register`
@@ -37,12 +42,8 @@ pub async fn register(
     Json(req): Json<RegistrationRequest>,
 ) -> Result<impl IntoResponse, OAuthError> {
     // Open DCR is unauthenticated; cap total clients so it cannot fill the DB.
-    const MAX_CLIENTS: i64 = 10_000;
-    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauth_clients")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| OAuthError::from(anyhow::Error::from(e)))?;
-    if count >= MAX_CLIENTS {
+    let count = store::count_clients(&state.db).await?;
+    if count >= store::MAX_CLIENTS {
         return Err(OAuthError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "temporarily_unavailable",
@@ -88,8 +89,14 @@ pub async fn register(
         Some(random_token())
     };
 
+    let application_type = req
+        .application_type
+        .clone()
+        .unwrap_or_else(|| "web".to_string());
+
     let metadata = serde_json::json!({
         "client_name": req.client_name,
+        "application_type": application_type,
         "scope": req.scope,
         "token_endpoint_auth_method": auth_method,
         "grant_types": grant_types,
@@ -119,6 +126,7 @@ pub async fn register(
         "response_types": response_types,
         "client_name": req.client_name,
         "scope": req.scope,
+        "application_type": application_type,
     });
     if let Some(secret) = client_secret {
         body["client_secret"] = serde_json::Value::String(secret);

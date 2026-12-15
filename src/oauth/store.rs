@@ -65,6 +65,45 @@ pub async fn create_client(
     Ok(())
 }
 
+/// Insert or refresh a client whose identity comes from a URL (CIMD): the
+/// `client_id` is the document URL, so re-resolving the same client replaces the
+/// cached redirect URIs and metadata rather than adding a row.
+pub async fn upsert_client(
+    pool: &SqlitePool,
+    client_id: &str,
+    redirect_uris: &[String],
+    metadata: &serde_json::Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO oauth_clients (client_id, client_secret_hash, redirect_uris_json, metadata_json, created_at)
+         VALUES (?, NULL, ?, ?, ?)
+         ON CONFLICT(client_id) DO UPDATE SET
+             redirect_uris_json = excluded.redirect_uris_json,
+             metadata_json = excluded.metadata_json",
+    )
+    .bind(client_id)
+    .bind(serde_json::to_string(redirect_uris)?)
+    .bind(serde_json::to_string(metadata)?)
+    .bind(now_unix())
+    .execute(pool)
+    .await
+    .context("upserting oauth client")?;
+    Ok(())
+}
+
+/// Hard cap on registered clients. Both registration paths are open to anyone
+/// who can reach the hub, so the table needs a ceiling.
+pub const MAX_CLIENTS: i64 = 10_000;
+
+/// How many clients are registered (against [`MAX_CLIENTS`]).
+pub async fn count_clients(pool: &SqlitePool) -> Result<i64> {
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauth_clients")
+        .fetch_one(pool)
+        .await
+        .context("counting oauth clients")?;
+    Ok(count)
+}
+
 pub async fn get_client(pool: &SqlitePool, client_id: &str) -> Result<Option<Client>> {
     let row: Option<(String, Option<String>, String, String)> = sqlx::query_as(
         "SELECT client_id, client_secret_hash, redirect_uris_json, metadata_json

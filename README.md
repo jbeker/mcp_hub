@@ -97,10 +97,13 @@ All configuration is via environment variables:
 Backend tools are served on **connector group** endpoints. Create a group on the
 dashboard (or with `hub__create_group`), tick its member servers, and point your
 MCP client at the group's URL, e.g. `https://hub.example.com/mcp/monitoring`.
-The client discovers the authorization server (RFC 9728 / RFC 8414), registers
-itself (RFC 7591), and runs the OAuth flow — you log in with your passkey and
-approve access in the browser. Each group you add to a client is its own
-connector with its own OAuth grant.
+The client discovers the authorization server (RFC 9728 / RFC 8414), identifies
+itself — either with a Client ID Metadata Document, an HTTPS URL the hub fetches
+and validates, or by registering dynamically (RFC 7591) — and runs the OAuth
+flow: you log in with your passkey and approve access in the browser.
+Authorization responses carry `iss` (RFC 9207) so a client can confirm which
+server answered. Each group you add to a client is its own connector with its own
+OAuth grant.
 
 Why groups? claude.ai silently truncates a connector's tool registry at **256
 tools** — alphabetically, so a large backend's tail simply disappears. Keeping

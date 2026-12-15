@@ -7,6 +7,7 @@
 //! [`keys`]); refresh tokens are random and stored hashed.
 
 pub mod authorize;
+pub mod cimd;
 pub mod keys;
 pub mod metadata;
 pub mod register;
@@ -65,6 +66,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// A standards-shaped OAuth error (`{ "error", "error_description" }`).
+#[derive(Debug)]
 pub struct OAuthError {
     pub status: StatusCode,
     pub error: &'static str,

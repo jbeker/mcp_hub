@@ -104,6 +104,18 @@ async fn metadata_documents() {
         format!("{BASE}/authorize")
     );
     assert_eq!(as_meta["code_challenge_methods_supported"][0], "S256");
+    // Registration via a client metadata document, and RFC 9207 issuer
+    // identification, are both advertised.
+    assert_eq!(as_meta["client_id_metadata_document_supported"], true);
+    assert_eq!(
+        as_meta["authorization_response_iss_parameter_supported"],
+        true
+    );
+    assert!(as_meta["scopes_supported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "offline_access"));
 
     let pr_meta = json_body(
         app.clone()
@@ -352,6 +364,122 @@ async fn authorize_redirects_anonymous_to_login() {
     assert!(loc.starts_with("/login?next="));
 }
 
+/// Error responses from the authorization endpoint carry `iss` too, so a client
+/// can tell which authorization server rejected it (RFC 9207).
+#[tokio::test]
+async fn authorize_error_redirect_carries_iss() {
+    let state = test_state().await;
+    store::create_client(
+        &state.db,
+        "client-x",
+        None,
+        &["http://127.0.0.1:9999/cb".into()],
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+
+    // response_type=token is unsupported, which redirects the error back.
+    let uri = "/authorize?response_type=token&client_id=client-x&redirect_uri=http://127.0.0.1:9999/cb&code_challenge=abc&code_challenge_method=S256&state=xyz";
+    let resp = app(state)
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let loc = resp.headers()["location"].to_str().unwrap();
+    assert!(loc.contains("error=unsupported_response_type"));
+    assert!(loc.contains(&format!("iss={}", urlencoding(BASE))), "{loc}");
+}
+
+/// A URL `client_id` (CIMD) must not make the hub fetch anything for an
+/// anonymous visitor: sign-in comes first, then resolution.
+#[tokio::test]
+async fn cimd_authorize_requires_login_before_resolving() {
+    let uri = format!(
+        "/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge=abc&code_challenge_method=S256",
+        urlencoding("https://app.example.com/client.json"),
+        urlencoding("http://127.0.0.1:3000/callback"),
+    );
+    let resp = app(test_state().await)
+        .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(resp.headers()["location"]
+        .to_str()
+        .unwrap()
+        .starts_with("/login?next="));
+}
+
+/// A cached metadata document is reused inside its TTL: the authorization
+/// request validates its redirect_uri against the document and the consent page
+/// names the origin that served it, with no fetch involved.
+#[tokio::test]
+async fn cimd_client_resolves_from_its_cached_document() {
+    let state = test_state().await;
+    let user = users::create(&state.db, "u1", "alice", "Alice", false)
+        .await
+        .unwrap();
+    let sid = session::create(
+        &state.db,
+        &user.id,
+        &Default::default(),
+        state.config.session_idle_ttl_secs,
+    )
+    .await
+    .unwrap();
+    let session_header = signed_session_cookie(&state, &sid);
+
+    let client_id = "https://app.example.com/client.json";
+    store::upsert_client(
+        &state.db,
+        client_id,
+        &["http://127.0.0.1:3000/callback".into()],
+        &serde_json::json!({
+            "client_id": client_id,
+            "client_name": "Example Client",
+            "cimd": true,
+            "cimd_fetched_at": mcp_hub::util::now_unix(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let authorize = |path: String| {
+        app(state.clone()).oneshot(
+            Request::get(&path)
+                .header("cookie", &session_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+
+    let ok = authorize(format!(
+        "/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge=abc&code_challenge_method=S256",
+        urlencoding(client_id),
+        urlencoding("http://127.0.0.1:3000/callback"),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let html = text_body(ok).await;
+    assert!(html.contains("Example Client"));
+    assert!(
+        html.contains("app.example.com"),
+        "consent page should name the origin that claimed the identity"
+    );
+
+    // A redirect_uri the document does not list is refused.
+    let bad = authorize(format!(
+        "/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge=abc&code_challenge_method=S256",
+        urlencoding(client_id),
+        urlencoding("http://127.0.0.1:3000/evil"),
+    ))
+    .await
+    .unwrap();
+    assert!(text_body(bad).await.contains("not registered"));
+}
+
 #[tokio::test]
 async fn authorize_rejects_unknown_client() {
     let resp = app(test_state().await)
@@ -581,6 +709,11 @@ async fn full_consent_flow_issues_and_exchanges_code() {
     assert_eq!(decision.status(), StatusCode::SEE_OTHER);
     let location = decision.headers()["location"].to_str().unwrap().to_string();
     assert!(location.contains("state=st123"));
+    // RFC 9207: the authorization response names its issuer.
+    assert!(
+        location.contains(&format!("iss={}", urlencoding(BASE))),
+        "success redirect must carry iss: {location}"
+    );
     let code = url::Url::parse(&location)
         .unwrap()
         .query_pairs()
