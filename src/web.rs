@@ -346,6 +346,7 @@ fn server_fields(
     auth_mode: &str,
     oauth_client_id: &str,
     callback: &str,
+    oauth_panel: &str,
 ) -> String {
     let checked = |mode: &str| if auth_mode == mode { "checked" } else { "" };
     let (oauth_checked, manual_checked, none_checked) =
@@ -389,6 +390,7 @@ fn server_fields(
       <label class="choice"><input type="radio" name="auth_mode" value="manual" {manual_checked}> Manual — an API key or header you supply</label>
       <label class="choice"><input type="radio" name="auth_mode" value="none" {none_checked}> None</label>
     </fieldset>
+    <div class="auth-oauth {oauth_hidden}">{oauth_panel}</div>
     <details class="auth-oauth {oauth_hidden}">
       <summary>Advanced OAuth settings</summary>
       <p class="muted">Leave these blank unless the server's authorization server offers no automatic registration. In that case register the hub with it yourself, using the redirect URI <code>{callback}</code>, and enter the client it issues.</p>
@@ -422,6 +424,7 @@ fn server_fields(
         manual_hidden = manual_hidden,
         oauth_client_id = esc(oauth_client_id),
         callback = esc(callback),
+        oauth_panel = oauth_panel,
     )
 }
 
@@ -456,6 +459,7 @@ pub async fn new_server(
             "manual",
             "",
             &crate::upstream_oauth::callback_url(&state),
+            "",
         ),
     );
     page("Add a server", &body).into_response()
@@ -753,6 +757,10 @@ pub async fn server_detail(
     } else {
         None
     };
+    let (oauth_panel_html, oauth_forms) = match &oauth {
+        Some(o) => oauth_panel(&inst.id, o, &csrf),
+        None => (String::new(), String::new()),
+    };
     let fields = server_fields(
         &def.transport,
         false,
@@ -779,11 +787,8 @@ pub async fn server_detail(
             .and_then(|o| o.client_id.as_deref())
             .unwrap_or(""),
         &crate::upstream_oauth::callback_url(&state),
+        &oauth_panel_html,
     );
-    let oauth_section = match &oauth {
-        Some(o) => oauth_panel(&inst.id, o, &csrf),
-        None => String::new(),
-    };
 
     let toggle = if inst.enabled {
         format!(r#"<form method="post" action="/servers/{{id}}/disable">{csrf}<button class="ghost">Disable</button></form>"#)
@@ -862,7 +867,7 @@ pub async fn server_detail(
   {fields}
   <button type="submit">Save configuration</button>
 </form>
-{oauth_section}
+{oauth_forms}
 {git_section}
 <div class="row" style="margin-top:18px">
   <form method="post" action="/servers/{id}/test">{csrf}<button class="ghost">Test connection</button></form>
@@ -882,7 +887,7 @@ pub async fn server_detail(
         id = esc(&inst.id),
         csrf = csrf,
         fields = fields,
-        oauth_section = oauth_section,
+        oauth_forms = oauth_forms,
         git_section = git_section,
         toggle = toggle,
         restart = restart,
@@ -891,8 +896,10 @@ pub async fn server_detail(
 }
 
 /// The Authorization section of an OAuth server's page: whether the hub holds
-/// a grant, as which client, and the buttons to obtain or drop one.
-fn oauth_panel(id: &str, o: &crate::upstream_oauth::Summary, csrf: &str) -> String {
+/// a grant, as which client, and the buttons to obtain or drop one. Returns
+/// the panel, rendered inside the configuration form, and the standalone forms
+/// its buttons submit, rendered after it.
+fn oauth_panel(id: &str, o: &crate::upstream_oauth::Summary, csrf: &str) -> (String, String) {
     use crate::upstream_oauth::{METHOD_CIMD, METHOD_DCR, METHOD_PREREGISTERED};
     let method = match o.method.as_deref() {
         Some(METHOD_PREREGISTERED) => "pre-registered client",
@@ -923,37 +930,47 @@ fn oauth_panel(id: &str, o: &crate::upstream_oauth::Summary, csrf: &str) -> Stri
     } else {
         r#"<p class="status status-warn">Not authorized. The hub cannot connect to this server until you authorize it.</p>"#.to_string()
     };
-    let disconnect = if o.authorized || o.method.is_some() {
+    let can_disconnect = o.authorized || o.method.is_some();
+    let disconnect_button = if can_disconnect {
+        r#"<button type="submit" form="oauth-disconnect" class="ghost danger">Disconnect</button>"#
+    } else {
+        ""
+    };
+    let disconnect_form = if can_disconnect {
         format!(
-            r#"<form method="post" action="/servers/{id}/oauth/disconnect" data-confirm="Discard this server's stored tokens?">{csrf}<button class="ghost danger">Disconnect</button></form>"#,
+            r#"<form id="oauth-disconnect" method="post" action="/servers/{id}/oauth/disconnect" data-confirm="Discard this server's stored tokens?">{csrf}</form>"#,
             id = esc(id),
         )
     } else {
         String::new()
     };
-    format!(
-        r#"<section>
-  <h2>Authorization</h2>
-  {status}
-  <div class="row">
-    <form method="post" action="/servers/{id}/oauth/start" class="row">
-      {csrf}
-      <button>{verb}</button>
-      <label class="inline-select">Registration <select name="oauth_registration">
-        <option value="auto">Automatic</option>
-        <option value="dcr">Dynamic registration only</option>
-      </select></label>
-    </form>
-    {disconnect}
-  </div>
-</section>"#,
-        id = esc(id),
+    // The panel sits inside the configuration form, which cannot contain
+    // other forms, so its controls submit the standalone forms below by id.
+    let panel = format!(
+        r#"<div class="oauth-panel">
+      <h2>Authorization</h2>
+      {status}
+      <div class="row">
+        <button type="submit" form="oauth-start">{verb}</button>
+        <label class="inline-select">Registration <select name="oauth_registration" form="oauth-start">
+          <option value="auto">Automatic</option>
+          <option value="dcr">Dynamic registration only</option>
+        </select></label>
+        {disconnect_button}
+      </div>
+    </div>"#,
         verb = if o.authorized {
             "Authorize again"
         } else {
             "Authorize"
         },
-    )
+    );
+    let forms = format!(
+        r#"<form id="oauth-start" method="post" action="/servers/{id}/oauth/start">{csrf}</form>
+{disconnect_form}"#,
+        id = esc(id),
+    );
+    (panel, forms)
 }
 
 /// "expires in 55m" / "expired 2h ago".
