@@ -64,17 +64,20 @@ pub fn tools(admin: bool) -> Vec<Tool> {
                     "auth": {"type": "string", "enum": ["manual", "oauth"], "description": "http: 'manual' (default) sends the AUTHORIZATION env var; 'oauth' uses a grant the user authorizes in a browser"},
                     "oauth_client_id": {"type": "string", "description": "http + oauth (optional): a client ID pre-registered with the authorization server, for servers offering neither a client metadata document nor dynamic registration"},
                     "oauth_client_secret": {"type": "string", "description": "http + oauth (optional): the secret paired with oauth_client_id"},
-                    "connect_timeout_secs": {"type": "integer", "minimum": 0, "description": "Seconds the hub waits for this server to start and answer initialize; omit to use the hub default (HUB_BACKEND_CONNECT_TIMEOUT_SECS), 0 = no limit"}
+                    "connect_timeout_secs": {"type": "integer", "minimum": 0, "description": "Seconds the hub waits for this server to start and answer initialize; omit to use the hub default (HUB_BACKEND_CONNECT_TIMEOUT_SECS), 0 = no limit"},
+                    "custom_instructions": {"type": "string", "description": CUSTOM_INSTRUCTIONS_DESC}
                 }),
                 &["namespace", "transport"],
             ),
         ),
         tool(
             "hub__edit_server",
-            "Change one of your servers' command/url/repo/connect_timeout_secs/auth \
-             (omitted fields are left unchanged; pass connect_timeout_secs as \
-             null to go back to the hub default). The running server is \
-             relaunched with the new definition. Switching an http server to \
+            "Change one of your servers' command/url/repo/connect_timeout_secs/auth/\
+             custom_instructions (omitted fields are left unchanged; pass \
+             connect_timeout_secs as null to go back to the hub default, and \
+             custom_instructions as null or \"\" to clear it). The running \
+             server is relaunched, except when custom_instructions is the only \
+             field given. Switching an http server to \
              auth='oauth', or changing an OAuth server's url, leaves it \
              unauthorized until the user opens 'authorize_at' in a browser.",
             schema(
@@ -87,7 +90,8 @@ pub fn tools(admin: bool) -> Vec<Tool> {
                     "auth": {"type": "string", "enum": ["manual", "oauth"], "description": "http: 'manual' (default) sends the AUTHORIZATION env var; 'oauth' uses a grant the user authorizes in a browser"},
                     "oauth_client_id": {"type": "string", "description": "http + oauth (optional): a client ID pre-registered with the authorization server, for servers offering neither a client metadata document nor dynamic registration"},
                     "oauth_client_secret": {"type": "string", "description": "http + oauth (optional): the secret paired with oauth_client_id"},
-                    "connect_timeout_secs": {"type": ["integer", "null"], "minimum": 0, "description": "Seconds the hub waits for this server to start and answer initialize; 0 = no limit, null = hub default"}
+                    "connect_timeout_secs": {"type": ["integer", "null"], "minimum": 0, "description": "Seconds the hub waits for this server to start and answer initialize; 0 = no limit, null = hub default"},
+                    "custom_instructions": {"type": ["string", "null"], "description": CUSTOM_INSTRUCTIONS_DESC}
                 }),
                 &["namespace"],
             ),
@@ -688,6 +692,7 @@ async fn list_my_servers(state: &AppState, user_id: &str) -> Result<CallToolResu
             "url": def.as_ref().and_then(|d| d.url.clone()),
             "repo": def.as_ref().and_then(|d| d.repo.clone()),
             "connect_timeout_secs": def.as_ref().and_then(|d| d.connect_timeout_secs),
+            "custom_instructions": i.custom_instructions,
             "auth": def.as_ref().filter(|d| d.transport == "http").map(|d| {
                 if d.uses_oauth() { "oauth" } else { "manual" }
             }),
@@ -810,6 +815,35 @@ fn def_from_args(args: &JsonObject, display_name: &str) -> Result<ServerDef, Mcp
     }
 }
 
+/// Description of the `custom_instructions` argument on add/edit.
+const CUSTOM_INSTRUCTIONS_DESC: &str =
+    "Text added after this server's own MCP instructions in the \
+     instructions its connector groups send to clients (max 8 KiB). Clients read \
+     instructions when they connect, so a change reaches a client at its next connection.";
+
+/// The optional `custom_instructions` argument: `None` when absent, `Some("")`
+/// for null or an empty string (clear), else the text.
+fn custom_instructions_arg(args: &JsonObject) -> Result<Option<String>, McpError> {
+    match args.get("custom_instructions") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(String::new())),
+        Some(Value::String(s)) if s.trim().len() > instances::MAX_CUSTOM_INSTRUCTIONS => {
+            Err(McpError::invalid_params(
+                format!(
+                    "custom_instructions must be at most {} bytes",
+                    instances::MAX_CUSTOM_INSTRUCTIONS
+                ),
+                None,
+            ))
+        }
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(McpError::invalid_params(
+            "custom_instructions must be a string or null",
+            None,
+        )),
+    }
+}
+
 /// Parse an `env` object argument into a validated KEY=VALUE map.
 fn env_from_args(args: &JsonObject) -> Result<BTreeMap<String, String>, McpError> {
     let Some(obj) = args.get("env") else {
@@ -837,6 +871,7 @@ async fn add_server(
     let display_name = opt_str(args, "display_name").unwrap_or_else(|| namespace.clone());
     let def = def_from_args(args, &display_name)?;
     let env = env_from_args(args)?;
+    let custom_instructions = custom_instructions_arg(args)?;
 
     let inst = instances::create(
         &state.db,
@@ -851,6 +886,11 @@ async fn add_server(
     instances::replace_env(&state.db, &state.secrets, &inst.id, &env)
         .await
         .map_err(internal)?;
+    if let Some(text) = custom_instructions.as_deref() {
+        instances::set_custom_instructions(&state.db, &inst.id, text)
+            .await
+            .map_err(bad_request)?;
+    }
     if let Some(content) = opt_str(args, "config_file").filter(|c| !c.is_empty()) {
         instances::set_config_file(&state.db, &state.secrets, &inst.id, &content)
             .await
@@ -889,6 +929,8 @@ async fn edit_server(
         .await
         .map_err(internal)?;
     let old = def.clone();
+    // Validated before anything is written, so a bad value changes nothing.
+    let custom_instructions = custom_instructions_arg(args)?;
 
     if let Some(oauth) = auth_arg(args)? {
         if def.transport != "http" {
@@ -923,6 +965,11 @@ async fn edit_server(
         // Present-but-null resets to the hub default; an integer overrides it.
         def.connect_timeout_secs = opt_secs(args, "connect_timeout_secs")?;
     }
+    if let Some(text) = custom_instructions.as_deref() {
+        instances::set_custom_instructions(&state.db, &inst.id, text)
+            .await
+            .map_err(bad_request)?;
+    }
     instances::update_def(&state.db, &inst.id, &def)
         .await
         .map_err(internal)?;
@@ -940,11 +987,19 @@ async fn edit_server(
     .await
     .map_err(bad_request)?;
     // Pooled backends outlive sessions: relaunch the running one on the new
-    // def and let live clients re-list. A disabled server has nothing running.
-    if inst.enabled {
+    // def and let live clients re-list. A disabled server has nothing running,
+    // and custom instructions are read at each client's initialize, so an
+    // edit that names only them leaves the backend alone. Any other edit
+    // relaunches, even one that changes nothing (callers use that to restart).
+    let instructions_only = custom_instructions.is_some()
+        && args
+            .keys()
+            .all(|k| k == "namespace" || k == "custom_instructions");
+    let restart = inst.enabled && !instructions_only;
+    if restart {
         state.restart_backend(&inst.id, user_id);
     }
-    let mut out = json!({ "edited": true, "namespace": namespace, "restarted": inst.enabled });
+    let mut out = json!({ "edited": true, "namespace": namespace, "restarted": restart });
     if def.uses_oauth() {
         out["oauth"] = oauth_next_step(state, &inst.id).await;
     }

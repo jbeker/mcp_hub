@@ -235,6 +235,9 @@ pub struct Instance {
     pub built_commit: Option<String>,
     /// Build state: `unbuilt`, `ready`, or `error`.
     pub build_status: String,
+    /// Text the user adds after this server's own MCP instructions (see
+    /// [`set_custom_instructions`]). `None` when unset.
+    pub custom_instructions: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -249,6 +252,7 @@ struct Row {
     config_json: String,
     built_commit: Option<String>,
     build_status: String,
+    custom_instructions: Option<String>,
 }
 
 impl Row {
@@ -266,11 +270,12 @@ impl Row {
             config: serde_json::from_str(&self.config_json).unwrap_or_default(),
             built_commit: self.built_commit,
             build_status: self.build_status,
+            custom_instructions: self.custom_instructions.filter(|s| !s.trim().is_empty()),
         }
     }
 }
 
-const SELECT: &str = "SELECT id, user_id, catalog_server_id, custom_def_json, namespace, display_name, enabled, config_json, built_commit, build_status FROM user_server_instances";
+const SELECT: &str = "SELECT id, user_id, catalog_server_id, custom_def_json, namespace, display_name, enabled, config_json, built_commit, build_status, custom_instructions FROM user_server_instances";
 
 pub async fn list_for_user(pool: &SqlitePool, user_id: &str) -> Result<Vec<Instance>> {
     let rows: Vec<Row> = sqlx::query_as(&format!("{SELECT} WHERE user_id = ? ORDER BY namespace"))
@@ -417,6 +422,25 @@ pub async fn get_capabilities_snapshot(
     Ok(row
         .and_then(|(json,)| json)
         .and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+/// Upper bound on custom instructions, in bytes. Clients put server
+/// instructions into the model's context on every turn, so this stays small.
+pub const MAX_CUSTOM_INSTRUCTIONS: usize = 8 * 1024;
+
+/// Set (or, with blank text, clear) the text added after a server's own MCP
+/// instructions. Takes effect for each client at its next `initialize`.
+pub async fn set_custom_instructions(pool: &SqlitePool, id: &str, text: &str) -> Result<()> {
+    let text = text.trim();
+    if text.len() > MAX_CUSTOM_INSTRUCTIONS {
+        bail!("custom instructions must be at most {MAX_CUSTOM_INSTRUCTIONS} bytes");
+    }
+    sqlx::query("UPDATE user_server_instances SET custom_instructions = ? WHERE id = ?")
+        .bind((!text.is_empty()).then_some(text))
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn delete(pool: &SqlitePool, id: &str) -> Result<()> {

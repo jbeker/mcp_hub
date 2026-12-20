@@ -865,6 +865,7 @@ mod tests {
             config: Default::default(),
             built_commit: Some("abc".into()),
             build_status: build_status.into(),
+            custom_instructions: None,
         }
     }
 

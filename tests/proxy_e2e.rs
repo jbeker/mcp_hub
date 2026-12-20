@@ -1077,6 +1077,107 @@ async fn hub_with_mock_backend_limits(limits: Limits) -> (String, AppState, Stri
     (base, state, user.id, inst.id)
 }
 
+/// The instructions a connected client received at `initialize`.
+fn server_instructions(client: &RunningService<RoleClient, ()>) -> String {
+    client
+        .peer_info()
+        .as_deref()
+        .and_then(|i| i.instructions.clone())
+        .unwrap_or_default()
+}
+
+/// A group endpoint passes on each member server's own instructions, followed
+/// by the user's custom text; the management endpoint and a credential denied
+/// the server get neither.
+#[tokio::test]
+async fn group_instructions_carry_backend_and_custom_text() {
+    let (base, state, user_id, inst_id) = hub_with_mock_backend().await;
+    instances::set_custom_instructions(&state.db, &inst_id, "Custom mock guidance.")
+        .await
+        .unwrap();
+
+    // The backend's own instructions come from its capabilities snapshot,
+    // captured in the background once the pool first connects it.
+    let warm = connect_at(&base, "/mcp/g", group_token(&state, &base, &user_id, "c")).await;
+    warm.list_all_tools().await.unwrap();
+    for _ in 0..100 {
+        if instances::get_capabilities_snapshot(&state.db, &inst_id)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let _ = warm.cancel().await;
+
+    let client = connect_at(&base, "/mcp/g", group_token(&state, &base, &user_id, "c")).await;
+    let text = server_instructions(&client);
+    let own = text.find("Mock backend instructions.").expect(&text);
+    let custom = text.find("Custom mock guidance.").expect(&text);
+    assert!(
+        own < custom,
+        "custom text must follow the server's own: {text}"
+    );
+    assert!(text.contains("## Mock (tools prefixed mock__)"), "{text}");
+    let _ = client.cancel().await;
+
+    // The management endpoint describes only the hub.
+    let (token, _) = state
+        .signer
+        .issue_access_token(&user_id, "c", &format!("{base}/mcp"), "mcp", false, 3600)
+        .unwrap();
+    let mgmt = connect(&base, token).await;
+    assert!(!server_instructions(&mgmt).contains("mock"));
+
+    // Editing only the custom text through the tool does not relaunch the
+    // backend; the next connection sees the new text.
+    let edited = mgmt
+        .call_tool({
+            let mut p = CallToolRequestParams::new("hub__edit_server");
+            p.arguments = args(serde_json::json!({
+                "namespace": "mock",
+                "custom_instructions": "Updated guidance.",
+            }));
+            p
+        })
+        .await
+        .unwrap();
+    let edited_json = serde_json::to_string(&edited.content).unwrap();
+    assert!(
+        edited_json.contains(r#"\"restarted\": false"#),
+        "{edited_json}"
+    );
+    let _ = mgmt.cancel().await;
+    let client = connect_at(&base, "/mcp/g", group_token(&state, &base, &user_id, "c")).await;
+    let text = server_instructions(&client);
+    assert!(text.contains("Updated guidance."), "{text}");
+    assert!(!text.contains("Custom mock guidance."), "{text}");
+    let _ = client.cancel().await;
+
+    // A credential denied the server does not see its instructions.
+    mcp_hub::access::set_denials(
+        &state.db,
+        &user_id,
+        mcp_hub::access::OAUTH,
+        "denied",
+        std::slice::from_ref(&inst_id),
+    )
+    .await
+    .unwrap();
+    let denied = connect_at(
+        &base,
+        "/mcp/g",
+        group_token(&state, &base, &user_id, "denied"),
+    )
+    .await;
+    let text = server_instructions(&denied);
+    assert!(!text.contains("Custom mock guidance."), "{text}");
+    assert!(!text.contains("Mock backend instructions."), "{text}");
+    let _ = denied.cancel().await;
+}
+
 #[tokio::test]
 async fn denied_backend_is_hidden_from_oauth_client() {
     let (base, state, user_id, inst_id) = hub_with_mock_backend().await;

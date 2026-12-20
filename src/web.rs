@@ -343,6 +343,7 @@ fn server_fields(
     config_file: &str,
     connect_timeout: &str,
     hub_connect_timeout_secs: u64,
+    custom_instructions: &str,
     auth_mode: &str,
     oauth_client_id: &str,
     callback: &str,
@@ -404,7 +405,8 @@ fn server_fields(
     <p class="muted auth-manual {manual_hidden}">To authenticate, set <code>AUTHORIZATION</code> below to the credential; it is sent as <code>Authorization: Bearer &lt;value&gt;</code>. For a different scheme, add <code>AUTHORIZATION_METHOD</code> (e.g. <code>Basic</code>) — the credential is sent verbatim after it, so a <code>Basic</code> one must already be base64.</p>
   </div>
   <label>Environment variables (one <code>KEY=VALUE</code> per line; values may reference <code>${{VAR}}</code>, e.g. <code>GOOGLE_APPLICATION_CREDENTIALS=${{MCP_CONFIG_FILE}}</code>)<textarea name="env" rows="6" placeholder="API_TOKEN=...">{env}</textarea></label>
-  <label>Connect timeout in seconds (optional — how long the hub waits for this server to start and answer <code>initialize</code>; blank uses the hub default of {hub_connect}, <code>0</code> waits forever)<input name="connect_timeout_secs" type="number" min="0" step="1" value="{connect_timeout}" placeholder="{hub_connect_placeholder}"></label>"#,
+  <label>Connect timeout in seconds (optional — how long the hub waits for this server to start and answer <code>initialize</code>; blank uses the hub default of {hub_connect}, <code>0</code> waits forever)<input name="connect_timeout_secs" type="number" min="0" step="1" value="{connect_timeout}" placeholder="{hub_connect_placeholder}"></label>
+  <label>Custom instructions (optional — added after this server's own instructions in what its connector groups tell MCP clients; a client sees a change the next time it connects)<textarea name="custom_instructions" rows="4" maxlength="{max_instructions}" placeholder="e.g. Prefer read-only tools unless asked to make a change.">{custom_instructions}</textarea></label>"#,
         transport_field = transport_field,
         stdio_hidden = stdio_hidden,
         http_hidden = http_hidden,
@@ -417,6 +419,8 @@ fn server_fields(
         connect_timeout = esc(connect_timeout),
         hub_connect = secs_or(hub_connect_timeout_secs, "no limit"),
         hub_connect_placeholder = hub_connect_timeout_secs,
+        custom_instructions = esc(custom_instructions),
+        max_instructions = instances::MAX_CUSTOM_INSTRUCTIONS,
         oauth_checked = oauth_checked,
         manual_checked = manual_checked,
         none_checked = none_checked,
@@ -456,6 +460,7 @@ pub async fn new_server(
             "",
             "",
             state.config.limits.backend_connect_timeout_secs,
+            "",
             "manual",
             "",
             &crate::upstream_oauth::callback_url(&state),
@@ -490,6 +495,8 @@ pub struct CreateServerForm {
     pub config_file: String,
     #[serde(default)]
     pub connect_timeout_secs: String,
+    #[serde(default)]
+    pub custom_instructions: String,
     /// http: `oauth`, `manual` or `none`. Absent reads as manual.
     #[serde(default)]
     pub auth_mode: String,
@@ -548,6 +555,11 @@ pub async fn create_server(
         return error_page(&e.to_string());
     }
     if let Err(e) = apply_config_file(&state, &inst.id, &form.config_file).await {
+        return error_page(&e.to_string());
+    }
+    if let Err(e) =
+        instances::set_custom_instructions(&state.db, &inst.id, &form.custom_instructions).await
+    {
         return error_page(&e.to_string());
     }
     // Pooled backends outlive sessions, so the server-set change must be
@@ -774,6 +786,7 @@ pub async fn server_detail(
             .map(|s| s.to_string())
             .unwrap_or_default(),
         state.config.limits.backend_connect_timeout_secs,
+        inst.custom_instructions.as_deref().unwrap_or(""),
         if def.uses_oauth() {
             "oauth"
         } else if env.get("AUTHORIZATION").is_some_and(|v| !v.is_empty()) {
@@ -1284,6 +1297,11 @@ pub async fn save_config(
     };
     // Preserve the display name (not edited on this form).
     def.name = existing.name.clone();
+    if let Err(e) =
+        instances::set_custom_instructions(&state.db, &inst.id, &form.custom_instructions).await
+    {
+        return error_page(&e.to_string());
+    }
     if let Err(e) = instances::update_def(&state.db, &inst.id, &def).await {
         return error_page(&e.to_string());
     }

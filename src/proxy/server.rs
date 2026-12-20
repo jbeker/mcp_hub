@@ -7,11 +7,12 @@
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
-    ContentBlock, GetPromptRequestParams, GetPromptResponse, GetTaskParams, GetTaskResult, Icon,
-    Implementation, InputRequiredResult, ListPromptsResult, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, SealOptions, ServerCapabilities, ServerConfig,
-    SubscriptionFilter, UpdateTaskParams,
+    ContentBlock, DiscoverResult, GetPromptRequestParams, GetPromptResponse, GetTaskParams,
+    GetTaskResult, Icon, Implementation, InitializeRequestParams, InitializeResult,
+    InputRequiredResult, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, SealOptions, ServerCapabilities, ServerConfig, SubscriptionFilter,
+    UpdateTaskParams,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -78,6 +79,50 @@ struct Bound {
     admin: bool,
 }
 
+/// What every endpoint tells clients about the hub itself.
+const HUB_INSTRUCTIONS: &str = "Aggregating MCP proxy. Tools and prompts are namespaced as \
+     <server>__<name>, and resource URIs as hub://<server>/<uri>. \
+     The base /mcp endpoint serves the hub__ management tools; each \
+     connector group you define serves its servers' tools at \
+     /mcp/<group> (see hub__list_groups).";
+
+/// One member server's part of a connector group's instructions.
+pub(crate) struct ServerInstructions<'a> {
+    pub namespace: &'a str,
+    pub display_name: &'a str,
+    /// What the backend itself sent at `initialize`, as last captured.
+    pub server: Option<&'a str>,
+    /// What the user added for this server.
+    pub custom: Option<&'a str>,
+}
+
+/// A connector group's instructions: the hub's own text, then a section per
+/// member server that has instructions of its own or custom ones (its own
+/// first). Servers with neither are left out.
+pub(crate) fn compose_instructions(servers: &[ServerInstructions<'_>]) -> String {
+    let mut out = String::from(HUB_INSTRUCTIONS);
+    for s in servers {
+        let parts: Vec<&str> = [s.server, s.custom]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "\n\n## {} (tools prefixed {}__)",
+            s.display_name, s.namespace
+        ));
+        for part in parts {
+            out.push_str("\n\n");
+            out.push_str(part);
+        }
+    }
+    out
+}
+
 impl HubProxy {
     pub fn new(state: AppState) -> Self {
         Self {
@@ -121,6 +166,50 @@ impl HubProxy {
                 .unwrap_or_default(),
             None => HashSet::new(),
         }
+    }
+
+    /// The instructions for the endpoint a request arrived on. The management
+    /// endpoint gets the hub's own text. A group endpoint adds, for each member
+    /// server the credential may use, that server's own instructions (from its
+    /// capabilities snapshot) and the user's custom text. Reads only the
+    /// database, never the backend pool, so a cold or slow backend cannot hold
+    /// up the handshake; a lookup error yields the hub's text alone.
+    async fn instructions_for(&self, ctx: &RequestContext<RoleServer>) -> String {
+        let (Ok(McpEndpoint::Group { group_id, .. }), Ok(authed)) =
+            (Self::endpoint(ctx), Self::authed(ctx))
+        else {
+            return HUB_INSTRUCTIONS.into();
+        };
+        let db = &self.state.db;
+        let members = crate::groups::member_instance_ids(db, &group_id)
+            .await
+            .unwrap_or_default();
+        let denied = self.denied_instances(ctx).await;
+        let insts = crate::instances::list_for_user(db, &authed.user_id)
+            .await
+            .unwrap_or_default();
+        let mut found = Vec::new();
+        for inst in insts
+            .into_iter()
+            .filter(|i| i.enabled && members.contains(&i.id) && !denied.contains(&i.id))
+        {
+            let server = crate::instances::get_capabilities_snapshot(db, &inst.id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|snap| snap.server.instructions);
+            found.push((inst, server));
+        }
+        let sections: Vec<ServerInstructions<'_>> = found
+            .iter()
+            .map(|(inst, server)| ServerInstructions {
+                namespace: &inst.namespace,
+                display_name: &inst.display_name,
+                server: server.as_deref(),
+                custom: inst.custom_instructions.as_deref(),
+            })
+            .collect();
+        compose_instructions(&sections)
     }
 
     /// Bind this session to the request's user (lazy, once). Deliberately does
@@ -761,15 +850,35 @@ impl ServerHandler for HubProxy {
             .enable_tasks()
             .build();
         info.server_info = server_info;
-        info.instructions = Some(
-            "Aggregating MCP proxy. Tools and prompts are namespaced as \
-             <server>__<name>, and resource URIs as hub://<server>/<uri>. \
-             The base /mcp endpoint serves the hub__ management tools; each \
-             connector group you define serves its servers' tools at \
-             /mcp/<group> (see hub__list_groups)."
-                .into(),
-        );
+        info.instructions = Some(HUB_INSTRUCTIONS.into());
         info
+    }
+
+    /// `initialize` as rmcp does it, but with instructions for the endpoint the
+    /// client connected to (see [`HubProxy::instructions_for`]).
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        result.instructions = Some(self.instructions_for(&context).await);
+        Ok(result)
+    }
+
+    /// `server/discover` (2026-07-28 peers, which skip `initialize`), with the
+    /// same per-endpoint instructions.
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, McpError> {
+        let mut info = self.get_info();
+        info.instructions = Some(self.instructions_for(&context).await);
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            info,
+        ))
     }
 
     async fn list_tools(
@@ -1289,5 +1398,50 @@ impl ServerHandler for HubProxy {
         );
         self.check_response_size(&result)?;
         Ok(result.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server<'a>(
+        namespace: &'a str,
+        server: Option<&'a str>,
+        custom: Option<&'a str>,
+    ) -> ServerInstructions<'a> {
+        ServerInstructions {
+            namespace,
+            display_name: namespace,
+            server,
+            custom,
+        }
+    }
+
+    #[test]
+    fn group_instructions_list_each_server_with_custom_text_last() {
+        let text = compose_instructions(&[
+            server("alpha", Some("Alpha says hi."), Some("  Be careful.  ")),
+            server("beta", None, Some("Beta custom.")),
+            server("gamma", Some("Gamma only."), None),
+        ]);
+        assert_eq!(
+            text,
+            format!(
+                "{HUB_INSTRUCTIONS}\n\n\
+                 ## alpha (tools prefixed alpha__)\n\nAlpha says hi.\n\nBe careful.\n\n\
+                 ## beta (tools prefixed beta__)\n\nBeta custom.\n\n\
+                 ## gamma (tools prefixed gamma__)\n\nGamma only."
+            )
+        );
+    }
+
+    #[test]
+    fn servers_without_instructions_are_left_out() {
+        let text = compose_instructions(&[
+            server("quiet", None, Some("   ")),
+            server("q2", Some(""), None),
+        ]);
+        assert_eq!(text, HUB_INSTRUCTIONS);
     }
 }

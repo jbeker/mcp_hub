@@ -218,6 +218,7 @@ impl ServerHandler for Mock {
             .enable_resources()
             .enable_prompts()
             .build();
+        info.instructions = Some("Mock backend instructions.".into());
         info
     }
 
