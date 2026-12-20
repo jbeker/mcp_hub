@@ -168,7 +168,7 @@ Three freshness mechanisms, from most to least automatic:
 | `hub__whoami` | user | Current user + configured servers |
 | `hub__list_my_servers` | user | Your servers, their launch command and last connection status |
 | `hub__add_server` | user | Add a server (`transport` + `command`/`url`/`repo`/`env`) |
-| `hub__edit_server` | user | Change a server's command / url / repo / custom instructions |
+| `hub__edit_server` | user | Change a server's display name / command / url / repo / custom instructions (the namespace is fixed) |
 | `hub__set_env` | user | Replace a server's environment variables |
 | `hub__update_server` | user | (Re)build a git-sourced server from its repo |
 | `hub__list_git_credentials` / `hub__set_git_credential` / `hub__delete_git_credential` | user | Per-host tokens for building private repos |
@@ -207,7 +207,8 @@ instructions** you add on the server form or with `custom_instructions` on
 to steer how a model uses a server, e.g. "Prefer read-only tools unless asked
 to make a change." Clients read instructions when they connect, so a change
 reaches a client at its next connection. Editing only the custom instructions
-through `hub__edit_server` does not relaunch the backend.
+(or the display name) through `hub__edit_server` does not relaunch the
+backend.
 
 ### OAuth-protected http servers
 

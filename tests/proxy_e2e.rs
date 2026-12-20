@@ -1178,6 +1178,64 @@ async fn group_instructions_carry_backend_and_custom_text() {
     let _ = denied.cancel().await;
 }
 
+/// Renaming a server changes its display name everywhere it is shown, keeps
+/// the namespace, and does not relaunch the backend.
+#[tokio::test]
+async fn edit_server_renames_without_restart() {
+    let (base, state, user_id, inst_id) = hub_with_mock_backend().await;
+    instances::set_custom_instructions(&state.db, &inst_id, "Some guidance.")
+        .await
+        .unwrap();
+    let (token, _) = state
+        .signer
+        .issue_access_token(&user_id, "c", &format!("{base}/mcp"), "mcp", false, 3600)
+        .unwrap();
+    let mgmt = connect(&base, token).await;
+    let call = |arguments: serde_json::Value| {
+        let mut p = CallToolRequestParams::new("hub__edit_server");
+        p.arguments = args(arguments);
+        p
+    };
+
+    let edited = mgmt
+        .call_tool(call(serde_json::json!({
+            "namespace": "mock",
+            "display_name": "  Renamed Mock  ",
+        })))
+        .await
+        .unwrap();
+    let edited_json = serde_json::to_string(&edited.content).unwrap();
+    assert!(
+        edited_json.contains(r#"\"restarted\": false"#),
+        "{edited_json}"
+    );
+
+    let inst = instances::get(&state.db, &inst_id).await.unwrap().unwrap();
+    assert_eq!(inst.display_name, "Renamed Mock");
+    assert_eq!(inst.namespace, "mock");
+    assert_eq!(inst.custom_def.unwrap().name, "Renamed Mock");
+
+    let client = connect_at(&base, "/mcp/g", group_token(&state, &base, &user_id, "c")).await;
+    let text = server_instructions(&client);
+    assert!(
+        text.contains("## Renamed Mock (tools prefixed mock__)"),
+        "{text}"
+    );
+    let _ = client.cancel().await;
+
+    // An over-long name is rejected and changes nothing.
+    let err = mgmt
+        .call_tool(call(serde_json::json!({
+            "namespace": "mock",
+            "display_name": "x".repeat(instances::MAX_DISPLAY_NAME + 1),
+        })))
+        .await;
+    assert!(err.is_err(), "{err:?}");
+    let inst = instances::get(&state.db, &inst_id).await.unwrap().unwrap();
+    assert_eq!(inst.display_name, "Renamed Mock");
+    let _ = mgmt.cancel().await;
+}
+
 #[tokio::test]
 async fn denied_backend_is_hidden_from_oauth_client() {
     let (base, state, user_id, inst_id) = hub_with_mock_backend().await;

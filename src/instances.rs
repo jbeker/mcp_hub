@@ -424,6 +424,38 @@ pub async fn get_capabilities_snapshot(
         .and_then(|json| serde_json::from_str(&json).ok()))
 }
 
+/// Longest display name accepted, in characters.
+pub const MAX_DISPLAY_NAME: usize = 100;
+
+/// Validate and normalise a display name: trimmed, non-empty, bounded.
+pub fn clean_display_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("display name must not be empty");
+    }
+    if name.chars().count() > MAX_DISPLAY_NAME {
+        bail!("display name must be at most {MAX_DISPLAY_NAME} characters");
+    }
+    Ok(name.to_string())
+}
+
+/// Rename an instance (its display name only; the namespace is fixed). The
+/// stored definition's informational `name` follows it.
+pub async fn set_display_name(pool: &SqlitePool, id: &str, name: &str) -> Result<()> {
+    let name = clean_display_name(name)?;
+    sqlx::query(
+        "UPDATE user_server_instances SET display_name = ?, \
+         custom_def_json = CASE WHEN custom_def_json IS NULL THEN NULL \
+         ELSE json_set(custom_def_json, '$.name', ?) END WHERE id = ?",
+    )
+    .bind(&name)
+    .bind(&name)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Upper bound on custom instructions, in bytes. Clients put server
 /// instructions into the model's context on every turn, so this stays small.
 pub const MAX_CUSTOM_INSTRUCTIONS: usize = 8 * 1024;

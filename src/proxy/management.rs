@@ -72,17 +72,19 @@ pub fn tools(admin: bool) -> Vec<Tool> {
         ),
         tool(
             "hub__edit_server",
-            "Change one of your servers' command/url/repo/connect_timeout_secs/auth/\
-             custom_instructions (omitted fields are left unchanged; pass \
+            "Change one of your servers' display_name/command/url/repo/\
+             connect_timeout_secs/auth/custom_instructions (the namespace is \
+             fixed; omitted fields are left unchanged; pass \
              connect_timeout_secs as null to go back to the hub default, and \
              custom_instructions as null or \"\" to clear it). The running \
-             server is relaunched, except when custom_instructions is the only \
-             field given. Switching an http server to \
+             server is relaunched, except when display_name and/or \
+             custom_instructions are the only fields given. Switching an http server to \
              auth='oauth', or changing an OAuth server's url, leaves it \
              unauthorized until the user opens 'authorize_at' in a browser.",
             schema(
                 json!({
-                    "namespace": {"type": "string"},
+                    "namespace": {"type": "string", "description": "Identifies the server; cannot be changed"},
+                    "display_name": {"type": "string", "description": "New human-readable name for the server"},
                     "command": {"type": "string"},
                     "url": {"type": "string"},
                     "repo": {"type": "string"},
@@ -931,6 +933,10 @@ async fn edit_server(
     let old = def.clone();
     // Validated before anything is written, so a bad value changes nothing.
     let custom_instructions = custom_instructions_arg(args)?;
+    let display_name = opt_str(args, "display_name")
+        .map(|n| instances::clean_display_name(&n))
+        .transpose()
+        .map_err(bad_request)?;
 
     if let Some(oauth) = auth_arg(args)? {
         if def.transport != "http" {
@@ -970,6 +976,12 @@ async fn edit_server(
             .await
             .map_err(bad_request)?;
     }
+    if let Some(name) = display_name.as_deref() {
+        def.name = name.to_string();
+        instances::set_display_name(&state.db, &inst.id, name)
+            .await
+            .map_err(bad_request)?;
+    }
     instances::update_def(&state.db, &inst.id, &def)
         .await
         .map_err(internal)?;
@@ -988,14 +1000,18 @@ async fn edit_server(
     .map_err(bad_request)?;
     // Pooled backends outlive sessions: relaunch the running one on the new
     // def and let live clients re-list. A disabled server has nothing running,
-    // and custom instructions are read at each client's initialize, so an
-    // edit that names only them leaves the backend alone. Any other edit
-    // relaunches, even one that changes nothing (callers use that to restart).
-    let instructions_only = custom_instructions.is_some()
-        && args
-            .keys()
-            .all(|k| k == "namespace" || k == "custom_instructions");
-    let restart = inst.enabled && !instructions_only;
+    // and the display name and custom instructions are read at each client's
+    // initialize, so an edit that names only them leaves the backend alone.
+    // Any other edit relaunches, even one that changes nothing (callers use
+    // that to restart).
+    let metadata_only = (custom_instructions.is_some() || display_name.is_some())
+        && args.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "namespace" | "custom_instructions" | "display_name"
+            )
+        });
+    let restart = inst.enabled && !metadata_only;
     if restart {
         state.restart_backend(&inst.id, user_id);
     }

@@ -877,6 +877,7 @@ pub async fn server_detail(
 {command}
 <form method="post" action="/servers/{id}/config">
   {csrf}
+  <label>Display name (the namespace <code>{ns}</code> stays fixed)<input name="display_name" value="{name}" required maxlength="{max_name}"></label>
   {fields}
   <button type="submit">Save configuration</button>
 </form>
@@ -893,6 +894,7 @@ pub async fn server_detail(
         ns = esc(&inst.namespace),
         transport = esc(&def.transport),
         status = if inst.enabled { "enabled" } else { "disabled" },
+        max_name = instances::MAX_DISPLAY_NAME,
         tabs = server_tabs(&inst.id, "config"),
         runtime = runtime_banner(state.runtime_status.get(&inst.id).as_ref()),
         argv_warning = argv_warning,
@@ -1295,8 +1297,19 @@ pub async fn save_config(
         Ok(v) => v,
         Err(e) => return error_page(&e),
     };
-    // Preserve the display name (not edited on this form).
-    def.name = existing.name.clone();
+    // A blank display name keeps the current one.
+    let display_name = if form.display_name.trim().is_empty() {
+        inst.display_name.clone()
+    } else {
+        match instances::clean_display_name(&form.display_name) {
+            Ok(n) => n,
+            Err(e) => return error_page(&e.to_string()),
+        }
+    };
+    def.name = display_name.clone();
+    if let Err(e) = instances::set_display_name(&state.db, &inst.id, &display_name).await {
+        return error_page(&e.to_string());
+    }
     if let Err(e) =
         instances::set_custom_instructions(&state.db, &inst.id, &form.custom_instructions).await
     {
