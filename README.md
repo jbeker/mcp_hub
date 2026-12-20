@@ -13,7 +13,7 @@ Run one hub, let your users sign in with **passkeys**, add their own MCP servers
 - **Standards-based auth**: passkeys (WebAuthn) authenticate humans; the hub is its own OAuth 2.1 Authorization Server (PKCE, Dynamic Client Registration, ES256 JWTs, JWKS) for MCP clients.
 - **Sandboxed stdio**: each user's stdio subprocesses run as a distinct unprivileged UID, so a user's command cannot read the master key or other users' secrets.
 
-A **stdio** server runs a command (`uvx …`, `npx …`) as a subprocess; it may optionally point at a **git repo**, which the hub builds once into a cached virtualenv. An **http** server is a remote endpoint the hub proxies (with an `AUTHORIZATION` env var sent as the request header, `Bearer` by default).
+A **stdio** server runs a command (`uvx …`, `npx …`) as a subprocess; it may optionally point at a **git repo**, which the hub builds once into a cached virtualenv. An **http** server is a remote endpoint the hub proxies, authenticating either with an `AUTHORIZATION` env var sent as the request header (`Bearer` by default) or with an OAuth grant the hub obtains and refreshes.
 
 ## Architecture
 
@@ -197,6 +197,41 @@ the dashboard (**+ Add a server**) or with `hub__add_server`:
   verbatim after the scheme — nothing is encoded for you, so a `Basic` credential
   must already be base64 (`printf 'user:pass' | base64`).
 
+### OAuth-protected http servers
+
+The hub can also sign in to a remote server with OAuth 2.1 and keep the token
+current. On the add form, enter the URL and click **Detect authentication** (it
+also runs when you leave the URL field): the hub reads the server's OAuth
+metadata and preselects one of three choices, which you can override.
+
+- **OAuth** — saving sends your browser to the server's authorization server.
+  After you approve, the hub stores the tokens (encrypted, like every other
+  secret), connects, and refreshes the access token as needed. The server's page
+  shows the grant's issuer, scopes and expiry, with **Authorize again** and
+  **Disconnect** buttons.
+- **Manual** — the `AUTHORIZATION` env var described above.
+- **None** — the server accepts unauthenticated requests.
+
+The hub identifies itself to the authorization server by the first of these that
+applies, the order the MCP 2026-07-28 revision recommends:
+
+1. A **pre-registered client** — a client ID (and optional secret) you obtained
+   from the authorization server yourself and entered under *Advanced OAuth
+   settings*. Register the redirect URI `<HUB_BASE_URL>/oauth/client/callback`.
+2. A **Client ID Metadata Document**, when the authorization server supports
+   them. The hub serves its own at `<HUB_BASE_URL>/oauth/client-metadata.json`;
+   the authorization server must be able to fetch that URL, and `HUB_BASE_URL`
+   must be https.
+3. **Dynamic Client Registration**. Choose *Dynamic registration only* to skip
+   step 2 when the authorization server cannot reach the hub.
+
+A grant belongs to one URL: changing a server's URL discards its tokens, and
+switching it to Manual discards the client as well. When a refresh token expires
+or is revoked the server shows "authorization required" until you authorize
+again. Over MCP, `hub__add_server` and `hub__edit_server` accept `auth: "oauth"`
+and return an `authorize_at` link to the server's page, since only a browser can
+complete the sign-in.
+
 Environment variables are entered as `KEY=VALUE` lines, encrypted at rest, and
 shown back to you (your own data) when editing.
 
@@ -373,6 +408,10 @@ claude.ai starts silently dropping tools).
 - OAuth uses PKCE (S256, mandatory), exact-match `redirect_uri`, and a per-session **CSRF token**
   on the consent and management forms. Responses carry `X-Frame-Options`, `nosniff`, and a CSP
   that forbids inline scripts.
+- Tokens the hub holds for **OAuth-protected http servers** are sealed with the same key and
+  never shown or returned by a tool. The authorization callback must arrive in the browser
+  session of the user who started it and carries a single-use `state`; PKCE (S256) and the
+  RFC 9207 issuer are checked before a code is exchanged.
 - Registration is invite-only. Invite codes carry 128 bits of entropy, are stored only as a
   SHA-256 hash, and are consumed by a single atomic update so a code cannot be redeemed twice.
 - **Back up `HUB_MASTER_KEY`** — losing it makes every stored secret, signing key, and session

@@ -517,6 +517,25 @@ async fn spawn_one(
                 return None;
             }
         };
+    // An OAuth backend connects with its stored grant. No grant (never
+    // authorized, or the URL changed since) is reported like any other
+    // connect failure, with a message saying where to fix it.
+    let oauth = if def.uses_oauth() {
+        match crate::upstream_oauth::manager_for(state, inst, &def).await {
+            Ok(m) => Some(m),
+            Err(e) => {
+                mark_status(
+                    state,
+                    inst,
+                    crate::status::RuntimeState::Error,
+                    Some(&format!("{e:#}")),
+                );
+                return None;
+            }
+        }
+    } else {
+        None
+    };
     let t0 = Instant::now();
     let result = Backend::spawn(
         &def,
@@ -531,6 +550,7 @@ async fn spawn_one(
         state.config.child_limits,
         def.connect_timeout_or(state.config.limits.backend_connect_timeout_secs),
         state.progress.clone(),
+        oauth,
     )
     .await;
     let elapsed_ms = t0.elapsed().as_millis() as u64;

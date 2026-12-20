@@ -47,6 +47,11 @@ pub struct ServerDef {
     /// raise it without loosening the limit for everything else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_timeout_secs: Option<u64>,
+    /// http: how the hub authenticates to the remote server. `None` (or
+    /// `"manual"`) sends whatever the `AUTHORIZATION` env var holds; `"oauth"`
+    /// uses the grant stored for this instance (see [`crate::upstream_oauth`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
 }
 
 impl ServerDef {
@@ -74,6 +79,11 @@ impl ServerDef {
             }
         }
         self
+    }
+
+    /// True for an http backend that authenticates with a stored OAuth grant.
+    pub fn uses_oauth(&self) -> bool {
+        self.transport == "http" && self.auth.as_deref() == Some(crate::upstream_oauth::AUTH_OAUTH)
     }
 
     /// True for a git-sourced stdio backend (has a non-empty repo, not http).
@@ -490,6 +500,7 @@ pub async fn migrate_catalog_instances(pool: &SqlitePool, secrets: &SecretBox) -
             entry,
             module,
             connect_timeout_secs: None,
+            auth: None,
         }
         .normalized();
 

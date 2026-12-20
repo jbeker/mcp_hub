@@ -33,6 +33,7 @@ pub mod sandbox;
 pub mod stats;
 pub mod status;
 pub mod tokens;
+pub mod upstream_oauth;
 pub mod users;
 pub mod util;
 pub mod web;
@@ -128,6 +129,10 @@ pub struct AppState {
     /// The API key gating `/metrics`, sealed at rest in the `settings` table
     /// and swapped in place when an admin regenerates it.
     pub metrics_key: Arc<std::sync::RwLock<String>>,
+    /// OAuth flows the hub has started as a *client* of a remote MCP server and
+    /// that await their callback, plus the per-instance locks that serialize
+    /// token refreshes (see [`upstream_oauth`]).
+    pub upstream_oauth: Arc<upstream_oauth::UpstreamOAuth>,
 }
 
 /// A registered client session's notification channel.
@@ -175,6 +180,7 @@ impl AppState {
             runtime_status: Arc::new(crate::status::StatusRegistry::default()),
             metrics: Arc::new(crate::metrics::Metrics::default()),
             metrics_key: Arc::new(std::sync::RwLock::new(metrics_key)),
+            upstream_oauth: Arc::new(upstream_oauth::UpstreamOAuth::default()),
             secrets,
             webauthn,
             signer,
@@ -456,7 +462,13 @@ pub fn build_router(state: AppState, static_dir: &str) -> Router {
         // Server management UI (every user manages their own)
         .route("/servers/new", get(web::new_server))
         .route("/servers/create", post(web::create_server))
+        .route("/servers/detect-auth", post(web::detect_auth))
         .route("/servers/{id}", get(web::server_detail))
+        .route("/servers/{id}/oauth/start", post(web::oauth_start))
+        .route(
+            "/servers/{id}/oauth/disconnect",
+            post(web::oauth_disconnect),
+        )
         .route("/servers/{id}/capabilities", get(web::server_capabilities))
         .route(
             "/servers/{id}/capabilities/refresh",
@@ -513,6 +525,14 @@ pub fn build_router(state: AppState, static_dir: &str) -> Router {
         .route("/authorize", get(authorize::authorize))
         .route("/authorize/decision", post(authorize::decision))
         .route("/token", post(token::token))
+        // The hub as an OAuth *client* of remote MCP servers: its client
+        // metadata document, and where their authorization servers send the
+        // browser back to.
+        .route(
+            upstream_oauth::CLIENT_METADATA_PATH,
+            get(upstream_oauth::client_metadata),
+        )
+        .route(upstream_oauth::CALLBACK_PATH, get(web::oauth_callback))
         // MCP proxy endpoint (bearer-authenticated, aggregates user backends)
         .nest_service("/mcp", crate::proxy::mcp_router(state.clone()))
         // Static assets

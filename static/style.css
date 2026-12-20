@@ -296,3 +296,15 @@ button.copy.copied .icon-check { display: block; }
 .copywrap.block { display: block; position: relative; }
 .copywrap.block pre.cmd { margin: 8px 0; padding-right: 40px; }
 .copywrap.block button.copy { position: absolute; top: 10px; right: 8px; background: var(--card); }
+
+/* Server form: authentication choice for http backends. */
+.detect { display: flex; align-items: center; gap: 12px; margin: 4px 0 12px; }
+.detect button { margin-top: 0; }
+fieldset.auth-choice { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; margin: 0 0 12px; }
+fieldset.auth-choice legend { font-size: 14px; padding: 0 6px; }
+label.choice { display: flex; align-items: baseline; gap: 8px; margin: 6px 0; }
+label.choice input { width: auto; margin: 0; }
+details.auth-oauth { margin: 0 0 12px; }
+details.auth-oauth summary { cursor: pointer; font-size: 14px; }
+label.inline-select { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 14px; }
+label.inline-select select { width: auto; margin: 0; }

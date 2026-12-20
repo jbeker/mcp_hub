@@ -343,7 +343,15 @@ fn server_fields(
     config_file: &str,
     connect_timeout: &str,
     hub_connect_timeout_secs: u64,
+    auth_mode: &str,
+    oauth_client_id: &str,
+    callback: &str,
 ) -> String {
+    let checked = |mode: &str| if auth_mode == mode { "checked" } else { "" };
+    let (oauth_checked, manual_checked, none_checked) =
+        (checked("oauth"), checked("manual"), checked("none"));
+    let oauth_hidden = if auth_mode == "oauth" { "" } else { "hidden" };
+    let manual_hidden = if auth_mode == "manual" { "" } else { "hidden" };
     let stdio_hidden = if transport == "http" { "hidden" } else { "" };
     let http_hidden = if transport == "http" { "" } else { "hidden" };
     let transport_field = if transport_select {
@@ -370,8 +378,28 @@ fn server_fields(
     <label>Config file (optional — written to the server's working directory; its path is exposed as <code>$MCP_CONFIG_FILE</code>)<textarea name="config_file" rows="6" placeholder="(paste a config file the server needs on disk)">{config_file}</textarea></label>
   </div>
   <div class="http-only {http_hidden}">
-    <label>Remote URL<input name="url" value="{url}" placeholder="https://server.example.com/mcp"></label>
-    <p class="muted">To authenticate, set <code>AUTHORIZATION</code> below to the credential; it is sent as <code>Authorization: Bearer &lt;value&gt;</code>. For a different scheme, add <code>AUTHORIZATION_METHOD</code> (e.g. <code>Basic</code>) — the credential is sent verbatim after it, so a <code>Basic</code> one must already be base64.</p>
+    <label>Remote URL<input name="url" id="remote-url" value="{url}" placeholder="https://server.example.com/mcp"></label>
+    <div class="detect">
+      <button type="button" class="ghost inline" id="detect-auth">Detect authentication</button>
+      <span id="detect-result" class="muted" role="status" aria-live="polite"></span>
+    </div>
+    <fieldset class="auth-choice">
+      <legend>Authentication</legend>
+      <label class="choice"><input type="radio" name="auth_mode" value="oauth" {oauth_checked}> OAuth — sign in at the server; the hub stores the token and refreshes it</label>
+      <label class="choice"><input type="radio" name="auth_mode" value="manual" {manual_checked}> Manual — an API key or header you supply</label>
+      <label class="choice"><input type="radio" name="auth_mode" value="none" {none_checked}> None</label>
+    </fieldset>
+    <details class="auth-oauth {oauth_hidden}">
+      <summary>Advanced OAuth settings</summary>
+      <p class="muted">Leave these blank unless the server's authorization server offers no automatic registration. In that case register the hub with it yourself, using the redirect URI <code>{callback}</code>, and enter the client it issues.</p>
+      <label>Client ID<input name="oauth_client_id" value="{oauth_client_id}" autocomplete="off"></label>
+      <label>Client secret (optional; blank keeps a stored one)<input name="oauth_client_secret" type="password" autocomplete="new-password"></label>
+      <label>Registration<select name="oauth_registration">
+        <option value="auto">Automatic — client metadata document, else dynamic registration</option>
+        <option value="dcr">Dynamic registration only</option>
+      </select></label>
+    </details>
+    <p class="muted auth-manual {manual_hidden}">To authenticate, set <code>AUTHORIZATION</code> below to the credential; it is sent as <code>Authorization: Bearer &lt;value&gt;</code>. For a different scheme, add <code>AUTHORIZATION_METHOD</code> (e.g. <code>Basic</code>) — the credential is sent verbatim after it, so a <code>Basic</code> one must already be base64.</p>
   </div>
   <label>Environment variables (one <code>KEY=VALUE</code> per line; values may reference <code>${{VAR}}</code>, e.g. <code>GOOGLE_APPLICATION_CREDENTIALS=${{MCP_CONFIG_FILE}}</code>)<textarea name="env" rows="6" placeholder="API_TOKEN=...">{env}</textarea></label>
   <label>Connect timeout in seconds (optional — how long the hub waits for this server to start and answer <code>initialize</code>; blank uses the hub default of {hub_connect}, <code>0</code> waits forever)<input name="connect_timeout_secs" type="number" min="0" step="1" value="{connect_timeout}" placeholder="{hub_connect_placeholder}"></label>"#,
@@ -387,6 +415,13 @@ fn server_fields(
         connect_timeout = esc(connect_timeout),
         hub_connect = secs_or(hub_connect_timeout_secs, "no limit"),
         hub_connect_placeholder = hub_connect_timeout_secs,
+        oauth_checked = oauth_checked,
+        manual_checked = manual_checked,
+        none_checked = none_checked,
+        oauth_hidden = oauth_hidden,
+        manual_hidden = manual_hidden,
+        oauth_client_id = esc(oauth_client_id),
+        callback = esc(callback),
     )
 }
 
@@ -418,6 +453,9 @@ pub async fn new_server(
             "",
             "",
             state.config.limits.backend_connect_timeout_secs,
+            "manual",
+            "",
+            &crate::upstream_oauth::callback_url(&state),
         ),
     );
     page("Add a server", &body).into_response()
@@ -448,6 +486,24 @@ pub struct CreateServerForm {
     pub config_file: String,
     #[serde(default)]
     pub connect_timeout_secs: String,
+    /// http: `oauth`, `manual` or `none`. Absent reads as manual.
+    #[serde(default)]
+    pub auth_mode: String,
+    #[serde(default)]
+    pub oauth_client_id: String,
+    #[serde(default)]
+    pub oauth_client_secret: String,
+    /// `auto` or `dcr` (skip the client metadata document).
+    #[serde(default)]
+    pub oauth_registration: String,
+}
+
+impl CreateServerForm {
+    fn oauth_options(&self) -> crate::upstream_oauth::BeginOptions {
+        crate::upstream_oauth::BeginOptions {
+            dcr_only: self.oauth_registration.trim() == "dcr",
+        }
+    }
 }
 
 /// `POST /servers/create`
@@ -495,7 +551,55 @@ pub async fn create_server(
     state.backend_pool.mark_dirty(&user.id);
     state.notify_tools_changed(&user.id);
     audit_ok("server.add", &user, &headers, form.namespace.trim());
+    // An OAuth server is no use until it is authorized, so go straight on to
+    // the authorization server rather than making the user find the button.
+    if def.uses_oauth() {
+        if let Err(e) = crate::upstream_oauth::set_preregistered(
+            &state,
+            &inst.id,
+            &form.oauth_client_id,
+            Some(&form.oauth_client_secret),
+        )
+        .await
+        {
+            return error_page(&e.to_string());
+        }
+        return start_oauth(&state, &user, &headers, &inst, &def, form.oauth_options()).await;
+    }
     Redirect::to(&format!("/servers/{}", inst.id)).into_response()
+}
+
+/// Begin an OAuth authorization for an instance and send the browser to the
+/// authorization server. A failure (no OAuth metadata, registration refused)
+/// lands on the server's page with the reason in its status banner.
+async fn start_oauth(
+    state: &AppState,
+    user: &users::User,
+    headers: &HeaderMap,
+    inst: &instances::Instance,
+    def: &instances::ServerDef,
+    options: crate::upstream_oauth::BeginOptions,
+) -> Response {
+    match crate::upstream_oauth::begin(state, &user.id, inst, def, options).await {
+        Ok(url) => {
+            audit_ok("server.oauth.start", user, headers, &inst.namespace);
+            Redirect::to(&url).into_response()
+        }
+        Err(e) => {
+            let reason = format!("could not start authorization: {e:#}");
+            audit_denied(
+                "server.oauth.start",
+                user,
+                headers,
+                &inst.namespace,
+                &reason,
+            );
+            state
+                .runtime_status
+                .set(&inst.id, crate::status::RuntimeState::Error, Some(&reason));
+            Redirect::to(&format!("/servers/{}", inst.id)).into_response()
+        }
+    }
 }
 
 /// Store or clear an instance's config file from a submitted form value. A blank
@@ -536,6 +640,11 @@ fn def_from_form(
         (!t.is_empty()).then(|| t.to_string())
     };
 
+    // OAuth is an http-only choice; "manual" and "none" both mean "send what
+    // the env holds", which for "none" is nothing.
+    let auth = (transport == "http" && form.auth_mode.trim() == "oauth")
+        .then(|| crate::upstream_oauth::AUTH_OAUTH.to_string());
+
     let (command, args, url, repo, git_ref) = if transport == "http" {
         let url = opt(&form.url).ok_or("a remote URL is required for an http server")?;
         instances::validate_remote_url(&url).map_err(|e| e.to_string())?;
@@ -571,6 +680,7 @@ fn def_from_form(
             entry: None,
             module: None,
             connect_timeout_secs,
+            auth,
         },
         env,
     ))
@@ -638,6 +748,11 @@ pub async fn server_detail(
         &secret_names,
     ));
 
+    let oauth = if def.uses_oauth() {
+        Some(crate::upstream_oauth::summary(&state, &inst.id).await)
+    } else {
+        None
+    };
     let fields = server_fields(
         &def.transport,
         false,
@@ -651,7 +766,24 @@ pub async fn server_detail(
             .map(|s| s.to_string())
             .unwrap_or_default(),
         state.config.limits.backend_connect_timeout_secs,
+        if def.uses_oauth() {
+            "oauth"
+        } else if env.get("AUTHORIZATION").is_some_and(|v| !v.is_empty()) {
+            "manual"
+        } else {
+            "none"
+        },
+        oauth
+            .as_ref()
+            .filter(|o| o.method.as_deref() == Some(crate::upstream_oauth::METHOD_PREREGISTERED))
+            .and_then(|o| o.client_id.as_deref())
+            .unwrap_or(""),
+        &crate::upstream_oauth::callback_url(&state),
     );
+    let oauth_section = match &oauth {
+        Some(o) => oauth_panel(&inst.id, o, &csrf),
+        None => String::new(),
+    };
 
     let toggle = if inst.enabled {
         format!(r#"<form method="post" action="/servers/{{id}}/disable">{csrf}<button class="ghost">Disable</button></form>"#)
@@ -730,6 +862,7 @@ pub async fn server_detail(
   {fields}
   <button type="submit">Save configuration</button>
 </form>
+{oauth_section}
 {git_section}
 <div class="row" style="margin-top:18px">
   <form method="post" action="/servers/{id}/test">{csrf}<button class="ghost">Test connection</button></form>
@@ -749,11 +882,248 @@ pub async fn server_detail(
         id = esc(&inst.id),
         csrf = csrf,
         fields = fields,
+        oauth_section = oauth_section,
         git_section = git_section,
         toggle = toggle,
         restart = restart,
     );
     page_wide(&inst.display_name, &body).into_response()
+}
+
+/// The Authorization section of an OAuth server's page: whether the hub holds
+/// a grant, as which client, and the buttons to obtain or drop one.
+fn oauth_panel(id: &str, o: &crate::upstream_oauth::Summary, csrf: &str) -> String {
+    use crate::upstream_oauth::{METHOD_CIMD, METHOD_DCR, METHOD_PREREGISTERED};
+    let method = match o.method.as_deref() {
+        Some(METHOD_PREREGISTERED) => "pre-registered client",
+        Some(METHOD_CIMD) => "client metadata document",
+        Some(METHOD_DCR) => "dynamically registered client",
+        _ => "",
+    };
+    let status = if o.authorized {
+        let mut parts = vec![format!("Authorized ({method})")];
+        if let Some(issuer) = &o.issuer {
+            parts.push(format!("issuer <code>{}</code>", esc(issuer)));
+        }
+        if !o.scopes.is_empty() {
+            parts.push(format!("scopes <code>{}</code>", esc(&o.scopes.join(" "))));
+        }
+        match (o.expires_at, o.refreshable) {
+            (Some(at), true) => parts.push(format!(
+                "access token {}, renewed automatically",
+                expiry_phrase(at)
+            )),
+            (Some(at), false) => parts.push(format!(
+                "access token {}; the server issued no refresh token, so authorize again then",
+                expiry_phrase(at)
+            )),
+            (None, _) => {}
+        }
+        format!(r#"<p class="status status-ok">{}.</p>"#, parts.join(" · "))
+    } else {
+        r#"<p class="status status-warn">Not authorized. The hub cannot connect to this server until you authorize it.</p>"#.to_string()
+    };
+    let disconnect = if o.authorized || o.method.is_some() {
+        format!(
+            r#"<form method="post" action="/servers/{id}/oauth/disconnect" data-confirm="Discard this server's stored tokens?">{csrf}<button class="ghost danger">Disconnect</button></form>"#,
+            id = esc(id),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<section>
+  <h2>Authorization</h2>
+  {status}
+  <div class="row">
+    <form method="post" action="/servers/{id}/oauth/start" class="row">
+      {csrf}
+      <button>{verb}</button>
+      <label class="inline-select">Registration <select name="oauth_registration">
+        <option value="auto">Automatic</option>
+        <option value="dcr">Dynamic registration only</option>
+      </select></label>
+    </form>
+    {disconnect}
+  </div>
+</section>"#,
+        id = esc(id),
+        verb = if o.authorized {
+            "Authorize again"
+        } else {
+            "Authorize"
+        },
+    )
+}
+
+/// "expires in 55m" / "expired 2h ago".
+fn expiry_phrase(at: i64) -> String {
+    let delta = at - crate::util::now_unix();
+    if delta >= 0 {
+        format!("expires in {}", duration(delta))
+    } else {
+        format!("expired {}", ago(-delta))
+    }
+}
+
+/// Form body of the detection request.
+#[derive(Deserialize)]
+pub struct DetectForm {
+    #[serde(default)]
+    pub csrf: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// `POST /servers/detect-auth` — work out how a remote URL expects clients to
+/// authenticate, for the add/edit form. Returns the
+/// [`Detection`](crate::upstream_oauth::Detection) as JSON, or `{"error": …}`.
+///
+/// It makes the hub fetch from a URL the user names, so it sits behind the
+/// session and CSRF checks and the same SSRF guard as a saved backend.
+pub async fn detect_auth(
+    State(state): State<AppState>,
+    AuthUser(_user): AuthUser,
+    jar: SignedCookieJar,
+    Form(form): Form<DetectForm>,
+) -> Response {
+    use axum::http::StatusCode;
+    use axum::Json;
+    if !session::check_csrf(&jar, &state.config.master_key, &form.csrf) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "invalid security token; reload the page"})),
+        )
+            .into_response();
+    }
+    match crate::upstream_oauth::detect(&state, &form.url).await {
+        Ok(d) => Json(d).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// Form body of the Authorize button.
+#[derive(Deserialize)]
+pub struct OAuthStartForm {
+    #[serde(default)]
+    pub csrf: String,
+    #[serde(default)]
+    pub oauth_registration: String,
+}
+
+/// `POST /servers/{id}/oauth/start` — begin (or repeat) the authorization and
+/// redirect the browser to the server's authorization server.
+pub async fn oauth_start(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    jar: SignedCookieJar,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<OAuthStartForm>,
+) -> Response {
+    if !session::check_csrf(&jar, &state.config.master_key, &form.csrf) {
+        audit_denied("server.oauth.start", &user, &headers, &id, "csrf");
+        return forbidden();
+    }
+    let Some(inst) = instances::get_owned(&state.db, &id, &user.id)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return error_page("server not found");
+    };
+    let def = match instances::resolve_def(&state.db, &inst).await {
+        Ok(d) => d,
+        Err(e) => return error_page(&e.to_string()),
+    };
+    if !def.uses_oauth() {
+        return error_page("this server is not set to authenticate with OAuth");
+    }
+    let options = crate::upstream_oauth::BeginOptions {
+        dcr_only: form.oauth_registration.trim() == "dcr",
+    };
+    start_oauth(&state, &user, &headers, &inst, &def, options).await
+}
+
+/// `POST /servers/{id}/oauth/disconnect` — discard the stored tokens.
+pub async fn oauth_disconnect(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    jar: SignedCookieJar,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    if !session::check_csrf(&jar, &state.config.master_key, &form.csrf) {
+        audit_denied("server.oauth.disconnect", &user, &headers, &id, "csrf");
+        return forbidden();
+    }
+    let Some(inst) = instances::get_owned(&state.db, &id, &user.id)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return error_page("server not found");
+    };
+    if let Err(e) = crate::upstream_oauth::disconnect(&state, &inst.id).await {
+        return error_page(&e.to_string());
+    }
+    // The pooled connection still holds a working token; drop it too.
+    if inst.enabled {
+        state.restart_backend(&inst.id, &user.id);
+    }
+    audit_ok("server.oauth.disconnect", &user, &headers, &inst.namespace);
+    Redirect::to(&format!("/servers/{id}")).into_response()
+}
+
+/// `GET /oauth/client/callback` — where a remote authorization server returns
+/// the browser. Exchanges the code, stores the grant, then connects once so the
+/// server's page shows straight away whether the grant works.
+pub async fn oauth_callback(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    headers: HeaderMap,
+    Query(query): Query<crate::upstream_oauth::CallbackQuery>,
+) -> Response {
+    match crate::upstream_oauth::complete(&state, &user.id, query).await {
+        Ok(instance_id) => {
+            if let Ok(Some(inst)) = instances::get_owned(&state.db, &instance_id, &user.id).await {
+                audit_ok("server.oauth.complete", &user, &headers, &inst.namespace);
+                let (status, detail, snapshot) = probe_instance(&state, &user.id, &inst).await;
+                state
+                    .runtime_status
+                    .set(&inst.id, status, detail.as_deref());
+                if let Some(snap) = &snapshot {
+                    let _ = instances::set_capabilities_snapshot(&state.db, &inst.id, snap).await;
+                }
+            }
+            Redirect::to(&format!("/servers/{instance_id}")).into_response()
+        }
+        Err(e) => {
+            audit_denied(
+                "server.oauth.complete",
+                &user,
+                &headers,
+                e.instance_id.as_deref().unwrap_or("-"),
+                &e.message,
+            );
+            match e.instance_id {
+                Some(id) => {
+                    state.runtime_status.set(
+                        &id,
+                        crate::status::RuntimeState::Error,
+                        Some(&format!("authorization failed: {}", e.message)),
+                    );
+                    Redirect::to(&format!("/servers/{id}")).into_response()
+                }
+                None => error_page(&e.message),
+            }
+        }
+    }
 }
 
 /// For stdio/git backends, show the exact command that will be executed.
@@ -906,6 +1276,17 @@ pub async fn save_config(
     if let Err(e) = apply_config_file(&state, &inst.id, &form.config_file).await {
         return error_page(&e.to_string());
     }
+    if let Err(e) = sync_oauth_after_edit(
+        &state,
+        &inst.id,
+        &existing,
+        &def,
+        Some((&form.oauth_client_id, &form.oauth_client_secret)),
+    )
+    .await
+    {
+        return error_page(&e.to_string());
+    }
     // The pooled backend is still running the old def/env; relaunch it and let
     // live sessions know. A disabled server has nothing running to relaunch.
     if inst.enabled {
@@ -913,6 +1294,36 @@ pub async fn save_config(
     }
     audit_ok("server.edit", &user, &headers, &inst.namespace);
     Redirect::to(&format!("/servers/{id}")).into_response()
+}
+
+/// Keep an instance's stored OAuth grant consistent with an edited definition.
+///
+/// A grant is for one URL and one client: leaving OAuth discards everything,
+/// and a changed URL discards the tokens (and any client the hub registered
+/// with the old server). `client`, when given, is the pre-registered client ID
+/// and secret as submitted; a changed ID replaces the stored client.
+pub(crate) async fn sync_oauth_after_edit(
+    state: &AppState,
+    instance_id: &str,
+    old: &instances::ServerDef,
+    new: &instances::ServerDef,
+    client: Option<(&str, &str)>,
+) -> anyhow::Result<()> {
+    use crate::upstream_oauth as up;
+    if !new.uses_oauth() {
+        if old.uses_oauth() {
+            up::disconnect(state, instance_id).await?;
+            up::delete_record(&state.db, instance_id).await?;
+        }
+        return Ok(());
+    }
+    if old.uses_oauth() && old.url != new.url {
+        up::disconnect(state, instance_id).await?;
+    }
+    if let Some((id, secret)) = client {
+        up::set_preregistered(state, instance_id, id, Some(secret)).await?;
+    }
+    Ok(())
 }
 
 async fn set_enabled_and_redirect(
@@ -1261,6 +1672,20 @@ async fn probe_instance(
                 )
             }
         };
+    let oauth = if def.uses_oauth() {
+        match crate::upstream_oauth::manager_for(state, inst, &def).await {
+            Ok(m) => Some(m),
+            Err(e) => {
+                return (
+                    crate::status::RuntimeState::Error,
+                    Some(format!("{e:#}")),
+                    None,
+                )
+            }
+        }
+    } else {
+        None
+    };
     match crate::proxy::backend::Backend::probe(
         &def,
         &env,
@@ -1270,6 +1695,7 @@ async fn probe_instance(
         config_file.as_deref(),
         state.config.child_limits,
         def.connect_timeout_or(state.config.limits.backend_connect_timeout_secs),
+        oauth,
     )
     .await
     {

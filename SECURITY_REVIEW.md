@@ -82,3 +82,38 @@ Three patterns explain most of the findings:
 3. **Nothing is rate-limited or swept.** The hub assumes a benign, low-volume client. Authenticated and unauthenticated endpoints alike can be flooded, and several tables grow without bound. Findings 3 and the P2 sweep items address this.
 
 The database-write-attacker findings (4, 5) are worth taking seriously despite needing write access: that access is exactly what a SQL-injection bug or a backup leak would grant, and these two fixes are small and localized.
+
+## Addendum, 2026-12-20: the hub as an OAuth client
+
+Added after the review above, and not covered by it. An http backend can now
+authenticate with an OAuth grant the hub obtains and stores (`src/upstream_oauth.rs`).
+What it adds to the attack surface, and how each part is handled:
+
+- **Stored tokens and client secrets.** One sealed JSON record per instance in
+  `instance_oauth`, under the same SecretBox as `instance_secrets`. No handler or
+  management tool returns any of it; the UI shows only method, issuer, scopes and
+  expiry. Removing an instance removes the row (`ON DELETE CASCADE`).
+- **The callback (`GET /oauth/client/callback`).** A cross-site GET by design. It
+  requires a hub session, and the session's user must be the one who started the
+  flow, so an attacker cannot plant their own authorization code on a victim's
+  server. `state` is single-use and expires after ten minutes; a flow is consumed
+  by the first callback that names it, valid or not. PKCE (S256) and the RFC 9207
+  issuer are enforced by rmcp before the code is exchanged.
+- **Starting a flow** is a CSRF-checked POST. The management tools return a link
+  to the server's page rather than a URL that starts one.
+- **Outbound requests to hosts the backend names.** Detection and discovery fetch
+  metadata from the backend and from the authorization server it points at.
+  `POST /servers/detect-auth` needs a session and CSRF token, and the backend URL
+  passes `check_backend_host`. With `HUB_BLOCK_PRIVATE_BACKEND_IPS` set, rmcp's
+  metadata address filter refuses private and loopback authorization servers
+  unless the backend URL itself names one; with it unset, private addresses are
+  allowed, matching the policy for backends.
+- **Bearer tokens and redirects.** The http client used for an OAuth backend
+  follows no redirects, so a token cannot be replayed to another origin.
+- **Refresh races.** Refreshes for one instance are serialized, so a pooled
+  connection and a Test-connection probe cannot both spend a rotating refresh
+  token and trip the server's reuse detection.
+
+Open: the hub does not revoke tokens at the authorization server on disconnect,
+and it trusts the reverse proxy to rate-limit `/servers/detect-auth` along with
+the other authenticated endpoints.

@@ -59,6 +59,9 @@ p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem", "jwk"] }
 rmcp = { version = "3", features = [
     "server",
     "client",
+    # OAuth client for http backends: discovery, CIMD/DCR registration, PKCE,
+    # refresh (the hub as an OAuth *client* of a remote MCP server).
+    "auth",
     "macros",
     # Elicitation types (to relay a backend's input requests) and the sealed
     # `requestState` codec that correlates an MRTR retry with the backend round
@@ -80,6 +83,8 @@ rmcp = { version = "3", features = [
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 # Misc
+# rmcp's OAuth `CredentialStore` trait is declared with it.
+async-trait = "0.1"
 futures = "0.3"
 uuid = { version = "1", features = ["v4", "serde"] }
 time = { version = "0.3", features = ["formatting", "macros"] }

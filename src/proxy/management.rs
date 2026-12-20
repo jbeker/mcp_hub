@@ -35,7 +35,9 @@ pub fn tools(admin: bool) -> Vec<Tool> {
         ),
         tool(
             "hub__list_my_servers",
-            "List your configured servers, their launch command and status.",
+            "List your configured servers, their launch command and status. An \
+             http server that authenticates with OAuth reports 'auth': 'oauth' \
+             and whether the hub holds a grant ('oauth_status').",
             schema(json!({}), &[]),
         ),
         tool(
@@ -44,7 +46,10 @@ pub fn tools(admin: bool) -> Vec<Tool> {
              (and optionally a 'repo' to build a cached environment from — Python \
              via uv or Go via go build, detected from pyproject.toml / go.mod; the \
              command's first word names the console script or built binary); for \
-             http, give a 'url'. 'env' is a map of environment variables (encrypted).",
+             http, give a 'url'. 'env' is a map of environment variables (encrypted). \
+             An http server that requires OAuth takes auth='oauth': it is added \
+             unauthorized, and the result's 'authorize_at' is a hub page the \
+             user must open in a browser to sign in at the remote server.",
             schema(
                 json!({
                     "namespace": {"type": "string", "description": "Unique tool-name prefix, e.g. 'zabbix'"},
@@ -56,6 +61,9 @@ pub fn tools(admin: bool) -> Vec<Tool> {
                     "display_name": {"type": "string"},
                     "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Values may reference ${VAR}, e.g. GOOGLE_APPLICATION_CREDENTIALS=${MCP_CONFIG_FILE}"},
                     "config_file": {"type": "string", "description": "stdio (optional): config file written to the server's working dir, path in MCP_CONFIG_FILE"},
+                    "auth": {"type": "string", "enum": ["manual", "oauth"], "description": "http: 'manual' (default) sends the AUTHORIZATION env var; 'oauth' uses a grant the user authorizes in a browser"},
+                    "oauth_client_id": {"type": "string", "description": "http + oauth (optional): a client ID pre-registered with the authorization server, for servers offering neither a client metadata document nor dynamic registration"},
+                    "oauth_client_secret": {"type": "string", "description": "http + oauth (optional): the secret paired with oauth_client_id"},
                     "connect_timeout_secs": {"type": "integer", "minimum": 0, "description": "Seconds the hub waits for this server to start and answer initialize; omit to use the hub default (HUB_BACKEND_CONNECT_TIMEOUT_SECS), 0 = no limit"}
                 }),
                 &["namespace", "transport"],
@@ -63,10 +71,12 @@ pub fn tools(admin: bool) -> Vec<Tool> {
         ),
         tool(
             "hub__edit_server",
-            "Change one of your servers' command/url/repo/connect_timeout_secs \
+            "Change one of your servers' command/url/repo/connect_timeout_secs/auth \
              (omitted fields are left unchanged; pass connect_timeout_secs as \
              null to go back to the hub default). The running server is \
-             relaunched with the new definition.",
+             relaunched with the new definition. Switching an http server to \
+             auth='oauth', or changing an OAuth server's url, leaves it \
+             unauthorized until the user opens 'authorize_at' in a browser.",
             schema(
                 json!({
                     "namespace": {"type": "string"},
@@ -74,6 +84,9 @@ pub fn tools(admin: bool) -> Vec<Tool> {
                     "url": {"type": "string"},
                     "repo": {"type": "string"},
                     "git_ref": {"type": "string"},
+                    "auth": {"type": "string", "enum": ["manual", "oauth"], "description": "http: 'manual' (default) sends the AUTHORIZATION env var; 'oauth' uses a grant the user authorizes in a browser"},
+                    "oauth_client_id": {"type": "string", "description": "http + oauth (optional): a client ID pre-registered with the authorization server, for servers offering neither a client metadata document nor dynamic registration"},
+                    "oauth_client_secret": {"type": "string", "description": "http + oauth (optional): the secret paired with oauth_client_id"},
                     "connect_timeout_secs": {"type": ["integer", "null"], "minimum": 0, "description": "Seconds the hub waits for this server to start and answer initialize; 0 = no limit, null = hub default"}
                 }),
                 &["namespace"],
@@ -87,8 +100,9 @@ pub fn tools(admin: bool) -> Vec<Tool> {
              ${MCP_CONFIG_FILE} for the config file's path. On an http server, \
              AUTHORIZATION is sent as the request's Authorization header, using \
              the Bearer scheme unless AUTHORIZATION_METHOD overrides it (e.g. \
-             Basic); the credential is sent verbatim after the scheme. The \
-             running server is relaunched with the new environment.",
+             Basic); the credential is sent verbatim after the scheme. A server \
+             set to OAuth ignores AUTHORIZATION. The running server is \
+             relaunched with the new environment.",
             schema(
                 json!({
                     "namespace": {"type": "string"},
@@ -661,6 +675,11 @@ async fn list_my_servers(state: &AppState, user_id: &str) -> Result<CallToolResu
             },
             None => None,
         };
+        // For an OAuth server, whether the hub holds a grant. Never the grant.
+        let oauth = match def.as_ref().filter(|d| d.uses_oauth()) {
+            Some(_) => Some(crate::upstream_oauth::summary(state, &i.id).await),
+            None => None,
+        };
         out.push(json!({
             "namespace": i.namespace,
             "display_name": i.display_name,
@@ -669,6 +688,16 @@ async fn list_my_servers(state: &AppState, user_id: &str) -> Result<CallToolResu
             "url": def.as_ref().and_then(|d| d.url.clone()),
             "repo": def.as_ref().and_then(|d| d.repo.clone()),
             "connect_timeout_secs": def.as_ref().and_then(|d| d.connect_timeout_secs),
+            "auth": def.as_ref().filter(|d| d.transport == "http").map(|d| {
+                if d.uses_oauth() { "oauth" } else { "manual" }
+            }),
+            "oauth_status": oauth.as_ref().map(|o| {
+                if o.authorized { "authorized" } else { "unauthorized" }
+            }),
+            "authorize_at": oauth
+                .as_ref()
+                .filter(|o| !o.authorized)
+                .map(|_| authorize_at(state, &i.id)),
             "command": command,
             "env_keys": env_keys,
             "build_status": i.build_status,
@@ -680,6 +709,43 @@ async fn list_my_servers(state: &AppState, user_id: &str) -> Result<CallToolResu
         }));
     }
     ok(json!({ "servers": out }))
+}
+
+/// The hub page where the user authorizes an OAuth server. A link to a page
+/// with a button, not to the flow itself: starting one is a state change, and
+/// a GET that did it could be triggered by any page the user visits.
+fn authorize_at(state: &AppState, instance_id: &str) -> String {
+    format!("{}/servers/{instance_id}", state.config.base_url)
+}
+
+/// Parse the optional `auth` argument: `Some(true)` for oauth, `Some(false)`
+/// for manual, `None` when absent.
+fn auth_arg(args: &JsonObject) -> Result<Option<bool>, McpError> {
+    match opt_str(args, "auth").as_deref() {
+        None => Ok(None),
+        Some("manual") => Ok(Some(false)),
+        Some("oauth") => Ok(Some(true)),
+        Some(_) => Err(McpError::invalid_params(
+            "auth must be 'manual' or 'oauth'",
+            None,
+        )),
+    }
+}
+
+/// What an OAuth server's add/edit result tells the caller to do next.
+async fn oauth_next_step(state: &AppState, instance_id: &str) -> Value {
+    if crate::upstream_oauth::summary(state, instance_id)
+        .await
+        .authorized
+    {
+        return Value::Null;
+    }
+    json!({
+        "authorize_at": authorize_at(state, instance_id),
+        "note": "This server authenticates with OAuth and is not authorized yet. \
+                 Ask the user to open authorize_at in a browser, sign in to the hub \
+                 if asked, and click Authorize. Its tools appear once that is done.",
+    })
 }
 
 /// Build a `ServerDef` from add-server args (transport stdio | http).
@@ -708,6 +774,9 @@ fn def_from_args(args: &JsonObject, display_name: &str) -> Result<ServerDef, Mcp
             entry: None,
             module: None,
             connect_timeout_secs,
+            auth: auth_arg(args)?
+                .unwrap_or(false)
+                .then(|| crate::upstream_oauth::AUTH_OAUTH.to_string()),
         })
     } else {
         let line = req_str(args, "command")?;
@@ -736,6 +805,7 @@ fn def_from_args(args: &JsonObject, display_name: &str) -> Result<ServerDef, Mcp
             entry: None,
             module: None,
             connect_timeout_secs,
+            auth: None,
         })
     }
 }
@@ -786,10 +856,26 @@ async fn add_server(
             .await
             .map_err(internal)?;
     }
+    if def.uses_oauth() {
+        if let Some(client_id) = opt_str(args, "oauth_client_id") {
+            crate::upstream_oauth::set_preregistered(
+                state,
+                &inst.id,
+                &client_id,
+                opt_str(args, "oauth_client_secret").as_deref(),
+            )
+            .await
+            .map_err(bad_request)?;
+        }
+    }
     // Pooled backends outlive sessions; push the server-set change at them.
     state.backend_pool.mark_dirty(user_id);
     state.notify_tools_changed(user_id);
-    ok(json!({ "added": true, "namespace": inst.namespace }))
+    let mut out = json!({ "added": true, "namespace": inst.namespace });
+    if def.uses_oauth() {
+        out["oauth"] = oauth_next_step(state, &inst.id).await;
+    }
+    ok(out)
 }
 
 async fn edit_server(
@@ -802,7 +888,17 @@ async fn edit_server(
     let mut def = instances::resolve_def(&state.db, &inst)
         .await
         .map_err(internal)?;
+    let old = def.clone();
 
+    if let Some(oauth) = auth_arg(args)? {
+        if def.transport != "http" {
+            return Err(McpError::invalid_params(
+                "auth applies to http servers only",
+                None,
+            ));
+        }
+        def.auth = oauth.then(|| crate::upstream_oauth::AUTH_OAUTH.to_string());
+    }
     if let Some(line) = opt_str(args, "command") {
         let (command, cmd_args) = instances::parse_command(&line).map_err(bad_request)?;
         def.command = command;
@@ -830,12 +926,29 @@ async fn edit_server(
     instances::update_def(&state.db, &inst.id, &def)
         .await
         .map_err(internal)?;
+    // A grant does not survive a change of URL or a move away from OAuth. The
+    // pre-registered client is only touched when the caller names one.
+    let client_id = opt_str(args, "oauth_client_id");
+    let client_secret = opt_str(args, "oauth_client_secret").unwrap_or_default();
+    crate::web::sync_oauth_after_edit(
+        state,
+        &inst.id,
+        &old,
+        &def,
+        client_id.as_deref().map(|id| (id, client_secret.as_str())),
+    )
+    .await
+    .map_err(bad_request)?;
     // Pooled backends outlive sessions: relaunch the running one on the new
     // def and let live clients re-list. A disabled server has nothing running.
     if inst.enabled {
         state.restart_backend(&inst.id, user_id);
     }
-    ok(json!({ "edited": true, "namespace": namespace, "restarted": inst.enabled }))
+    let mut out = json!({ "edited": true, "namespace": namespace, "restarted": inst.enabled });
+    if def.uses_oauth() {
+        out["oauth"] = oauth_next_step(state, &inst.id).await;
+    }
+    ok(out)
 }
 
 async fn set_env(

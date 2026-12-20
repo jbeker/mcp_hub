@@ -157,6 +157,7 @@ async fn unbuilt_git_backend_is_skipped() {
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     };
     let inst = instances::create(&state.db, &user.id, None, Some(&def), "git", "Git Server")
         .await
@@ -223,6 +224,7 @@ async fn git_credential_tools_never_echo_the_token() {
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     };
     instances::create(&state.db, "u1", None, Some(&def), "git", "Git Server")
         .await
@@ -316,6 +318,7 @@ async fn proxy_aggregates_a_stdio_backend() {
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     };
     let inst = instances::create(&state.db, &user.id, None, Some(&def), "mock", "Mock")
         .await
@@ -410,6 +413,7 @@ async fn slow_backend_call_times_out() {
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     };
     let inst = instances::create(&state.db, &user.id, None, Some(&def), "mock", "Mock")
         .await
@@ -478,6 +482,7 @@ async fn restart_reloads_backend_config_in_a_live_session() {
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     };
     let inst = instances::create(&state.db, &user.id, None, Some(&def), "mock", "Mock")
         .await
@@ -548,6 +553,7 @@ async fn failed_backend_reports_error_status() {
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     };
     let inst = instances::create(&state.db, &user.id, None, Some(&def), "broken", "Broken")
         .await
@@ -611,6 +617,7 @@ async fn proxy_aggregates_resources_and_prompts() {
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     };
     let inst = instances::create(&state.db, &user.id, None, Some(&def), "mock", "Mock")
         .await
@@ -1061,6 +1068,7 @@ async fn hub_with_mock_backend_limits(limits: Limits) -> (String, AppState, Stri
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     };
     let inst = instances::create(&state.db, &user.id, None, Some(&def), "mock", "Mock")
         .await
@@ -1381,6 +1389,7 @@ async fn http_backend_sends_the_configured_auth_scheme() {
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     };
     let inst = instances::create(&state.db, &user.id, None, Some(&def), "remote", "Remote")
         .await
@@ -1425,6 +1434,7 @@ fn mock_def() -> ServerDef {
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     }
 }
 
@@ -1549,6 +1559,7 @@ async fn per_server_connect_timeout_overrides_hub_default() {
         .unwrap();
     let def = ServerDef {
         connect_timeout_secs: Some(15),
+        auth: None,
         ..mock_def()
     };
     let inst = instances::create(&state.db, &user.id, None, Some(&def), "slow", "Slow")
@@ -3235,6 +3246,101 @@ async fn promoted_calls_ask_through_the_task() {
         .unwrap()
         .text
         .starts_with("hello alice"));
+
+    let _ = client.cancel().await;
+}
+
+/// The management tools can set a server up for OAuth, but only a browser can
+/// authorize it: the result names the hub page to open, the listing reports the
+/// server as unauthorized, and a client secret passed in is never echoed back.
+#[tokio::test]
+async fn management_tools_hand_oauth_servers_to_the_browser() {
+    const SECRET: &str = "e2e-oauth-client-secret";
+    let (base, state) = spawn_hub().await;
+    users::create(&state.db, "u1", "alice", "Alice", false)
+        .await
+        .unwrap();
+    let (token, _) = state
+        .signer
+        .issue_access_token("u1", "client", &format!("{base}/mcp"), "mcp", false, 3600)
+        .unwrap();
+    let client = connect(&base, token).await;
+    let call = |name: &'static str, a: serde_json::Value| {
+        let client = &client;
+        async move {
+            let res = client
+                .call_tool({
+                    let mut p = CallToolRequestParams::new(name);
+                    p.arguments = args(a);
+                    p
+                })
+                .await
+                .unwrap();
+            serde_json::to_string(&res).unwrap()
+        }
+    };
+
+    let added = call(
+        "hub__add_server",
+        serde_json::json!({
+            "namespace": "remote",
+            "transport": "http",
+            "url": "https://mcp.example.com/mcp",
+            "auth": "oauth",
+            "oauth_client_id": "my-client",
+            "oauth_client_secret": SECRET,
+        }),
+    )
+    .await;
+    let inst = instances::list_for_user(&state.db, "u1")
+        .await
+        .unwrap()
+        .remove(0);
+    let page = format!("{base}/servers/{}", inst.id);
+    assert!(added.contains(&page), "got {added}");
+    assert!(!added.contains(SECRET), "add echoed the secret: {added}");
+    assert!(inst.custom_def.as_ref().unwrap().uses_oauth());
+
+    let listed = call("hub__list_my_servers", serde_json::json!({})).await;
+    assert!(listed.contains(r#""auth":"oauth""#), "got {listed}");
+    assert!(
+        listed.contains(r#""oauth_status":"unauthorized""#),
+        "got {listed}"
+    );
+    assert!(listed.contains(&page), "got {listed}");
+    assert!(!listed.contains(SECRET), "list echoed the secret: {listed}");
+
+    // Back to manual: the stored client goes with it.
+    let edited = call(
+        "hub__edit_server",
+        serde_json::json!({"namespace": "remote", "auth": "manual"}),
+    )
+    .await;
+    assert!(!edited.contains("authorize_at"), "got {edited}");
+    let listed = call("hub__list_my_servers", serde_json::json!({})).await;
+    assert!(listed.contains(r#""auth":"manual""#), "got {listed}");
+    assert!(
+        mcp_hub::upstream_oauth::load_record(&state.db, &state.secrets, &inst.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // An unknown mode is refused, not quietly treated as manual.
+    let bad = client
+        .call_tool({
+            let mut p = CallToolRequestParams::new("hub__add_server");
+            p.arguments = args(serde_json::json!({
+                "namespace": "x", "transport": "http",
+                "url": "https://mcp.example.com/mcp", "auth": "magic",
+            }));
+            p
+        })
+        .await;
+    assert!(
+        format!("{bad:?}").contains("'manual' or 'oauth'"),
+        "an unknown auth mode must be rejected"
+    );
 
     let _ = client.cancel().await;
 }

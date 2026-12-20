@@ -268,6 +268,68 @@ function wire() {
     transport.addEventListener("change", sync);
     sync();
   }
+  // Server form, http only: choose how the hub authenticates. The radios show
+  // the settings that go with each choice; "Detect authentication" asks the hub
+  // what the URL advertises and preselects the matching radio — unless the
+  // user has already picked one, which always stands.
+  const authRadios = document.querySelectorAll('input[name="auth_mode"]');
+  if (authRadios.length) {
+    const form = authRadios[0].form;
+    const urlInput = document.getElementById("remote-url");
+    const detectBtn = document.getElementById("detect-auth");
+    const result = document.getElementById("detect-result");
+    let userChose = false;
+    let lastDetected = "";
+    const syncAuth = () => {
+      const mode = (form.querySelector('input[name="auth_mode"]:checked') || {}).value;
+      form.querySelectorAll(".auth-oauth").forEach((el) => el.classList.toggle("hidden", mode !== "oauth"));
+      form.querySelectorAll(".auth-manual").forEach((el) => el.classList.toggle("hidden", mode !== "manual"));
+    };
+    authRadios.forEach((r) =>
+      r.addEventListener("change", () => {
+        userChose = true;
+        syncAuth();
+      })
+    );
+    syncAuth();
+    const detect = async (explicit) => {
+      const url = urlInput.value.trim();
+      if (!url || (!explicit && url === lastDetected)) return;
+      lastDetected = url;
+      result.textContent = "Checking…";
+      detectBtn.disabled = true;
+      try {
+        const csrf = form.querySelector('input[name="csrf"]');
+        const resp = await fetch("/servers/detect-auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ csrf: csrf ? csrf.value : "", url }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "detection failed");
+        // A slow answer for a URL the user has since changed is stale.
+        if (urlInput.value.trim() !== url) return;
+        result.textContent = data.summary;
+        if (!userChose || explicit) {
+          const pick = form.querySelector(`input[name="auth_mode"][value="${data.recommended}"]`);
+          if (pick) pick.checked = true;
+          syncAuth();
+        }
+      } catch (e) {
+        result.textContent = e.message;
+      } finally {
+        detectBtn.disabled = false;
+      }
+    };
+    if (urlInput && detectBtn) {
+      detectBtn.addEventListener("click", () => detect(true));
+      // On the add form, check as soon as a URL has been entered. The edit
+      // form keeps its saved choice until Detect is clicked.
+      if (document.getElementById("transport-select")) {
+        urlInput.addEventListener("change", () => detect(false));
+      }
+    }
+  }
   // Confirm-before-submit for forms marked with data-confirm (replaces the
   // inline onsubmit handlers that a strict CSP would block).
   document.querySelectorAll("form[data-confirm]").forEach((f) => {

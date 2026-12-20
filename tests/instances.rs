@@ -26,6 +26,7 @@ fn stdio_def(command: &str, args: &[&str]) -> ServerDef {
         entry: None,
         module: None,
         connect_timeout_secs: None,
+        auth: None,
     }
 }
 

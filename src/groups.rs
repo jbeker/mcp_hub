@@ -219,6 +219,7 @@ mod tests {
             entry: None,
             module: None,
             connect_timeout_secs: None,
+            auth: None,
         };
         instances::create(pool, user_id, None, Some(&def), ns, ns)
             .await

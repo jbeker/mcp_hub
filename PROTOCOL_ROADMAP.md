@@ -178,7 +178,31 @@ never asked progress for still gets a target, because the SDK gives every
 outbound request a progress token of its own, so a promoted call reports even
 when the original caller wanted nothing.
 
-## 6. Decided against, or waiting
+## 6. OAuth client for http backends — *done 2026-12-20*
+
+Until now an http backend could only be given a static credential, so a server
+that required OAuth had to be wrapped in `mcp-remote` over stdio. The hub is now
+an OAuth 2.1 client in its own right, built on rmcp's `auth` feature.
+
+- **Discovery** through protected-resource metadata (RFC 9728) and
+  authorization-server metadata (RFC 8414), offered on the add-server form as a
+  detection step that preselects OAuth, a manual credential, or none.
+- **Client identity** in the order the 2026-07-28 revision recommends:
+  pre-registered client, Client ID Metadata Document (the hub serves one at
+  `/oauth/client-metadata.json`), then Dynamic Client Registration.
+- **Authorization code + PKCE** through the user's browser, with RFC 8707
+  `resource` and RFC 9207 `iss` validation. One fixed redirect URI,
+  `/oauth/client/callback`, serves every backend.
+- **Tokens** sealed per instance and refreshed on use; a refresh is serialized
+  per instance so a rotating refresh token is never spent twice.
+
+*(`src/upstream_oauth.rs`, `src/proxy/backend.rs`, `tests/backend_oauth.rs`)*
+
+Not done: token revocation at the authorization server on disconnect (the hub
+forgets the tokens but does not call a revocation endpoint), and step-up
+authorization when a backend answers 403 `insufficient_scope` mid-session.
+
+## 7. Decided against, or waiting
 
 - **Sampling and Roots** — deprecated upstream, and Anthropic lists sampling as
   unsupported. Do not implement. This closes the question the unit client handler

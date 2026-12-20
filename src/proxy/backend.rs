@@ -17,6 +17,7 @@ use rmcp::service::{
     serve_client_with_lifecycle, ClientLifecycleMode, NotificationContext, PeerRequestOptions,
     RunningService,
 };
+use rmcp::transport::auth::{AuthClient, AuthorizationManager};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::RoleClient;
@@ -74,6 +75,7 @@ impl Backend {
         child_limits: crate::config::ChildLimits,
         connect_timeout_secs: u64,
         progress: Progress,
+        oauth: Option<AuthorizationManager>,
     ) -> Result<Backend> {
         let peer = match def.transport.as_str() {
             "stdio" => {
@@ -99,16 +101,27 @@ impl Backend {
                 .with_context(|| format!("initializing stdio backend '{namespace}'"))?
             }
             "http" => {
-                let config =
-                    http_config(def, env).with_context(|| format!("backend '{namespace}'"))?;
-                let transport = StreamableHttpClientTransport::from_config(config);
-                init_with_timeout(
-                    transport,
-                    connect_timeout_secs,
-                    progress.clone(),
-                    instance_id.clone(),
-                )
-                .await
+                let config = http_config(def, env, oauth.is_some())
+                    .with_context(|| format!("backend '{namespace}'"))?;
+                match oauth {
+                    Some(manager) => init_with_timeout(
+                        oauth_transport(manager, config)?,
+                        connect_timeout_secs,
+                        progress.clone(),
+                        instance_id.clone(),
+                    )
+                    .await
+                    .map_err(explain_auth_failure),
+                    None => {
+                        init_with_timeout(
+                            StreamableHttpClientTransport::from_config(config),
+                            connect_timeout_secs,
+                            progress.clone(),
+                            instance_id.clone(),
+                        )
+                        .await
+                    }
+                }
                 .with_context(|| format!("connecting http backend '{namespace}'"))?
             }
             other => bail!("unsupported transport '{other}' for backend '{namespace}'"),
@@ -144,6 +157,7 @@ impl Backend {
         config_file: Option<&str>,
         child_limits: crate::config::ChildLimits,
         connect_timeout_secs: u64,
+        oauth: Option<AuthorizationManager>,
     ) -> Result<crate::instances::CapabilitiesSnapshot> {
         match def.transport.as_str() {
             "stdio" => {
@@ -189,14 +203,26 @@ impl Backend {
                 }
             }
             "http" => {
-                let transport = StreamableHttpClientTransport::from_config(http_config(def, env)?);
-                let peer = init_with_timeout(
-                    transport,
-                    connect_timeout_secs,
-                    Progress::default(),
-                    instance_id.to_string(),
-                )
-                .await
+                let config = http_config(def, env, oauth.is_some())?;
+                let peer = match oauth {
+                    Some(manager) => init_with_timeout(
+                        oauth_transport(manager, config)?,
+                        connect_timeout_secs,
+                        Progress::default(),
+                        instance_id.to_string(),
+                    )
+                    .await
+                    .map_err(explain_auth_failure),
+                    None => {
+                        init_with_timeout(
+                            StreamableHttpClientTransport::from_config(config),
+                            connect_timeout_secs,
+                            Progress::default(),
+                            instance_id.to_string(),
+                        )
+                        .await
+                    }
+                }
                 .context("connecting http backend")?;
                 let snap = capture_snapshot(&peer).await;
                 let _ = peer.cancel().await;
@@ -765,15 +791,23 @@ const AUTH_METHOD_KEY: &str = "AUTHORIZATION_METHOD";
 /// into `Authorization: Bearer <value>`; any other scheme has to be written as a
 /// custom header, since `auth_header` cannot express one. The two are mutually
 /// exclusive — setting both would emit two `Authorization` headers.
+///
+/// With `oauth` set the credential comes from the instance's stored grant
+/// instead (see [`oauth_transport`]), and `AUTHORIZATION` is ignored: sending
+/// both would put two credentials on one request.
 fn http_config(
     def: &ServerDef,
     env: &BTreeMap<String, String>,
+    oauth: bool,
 ) -> Result<StreamableHttpClientTransportConfig> {
     let url = def
         .url
         .clone()
         .ok_or_else(|| anyhow!("http backend has no url"))?;
     let mut config = StreamableHttpClientTransportConfig::with_uri(url);
+    if oauth {
+        return Ok(config);
+    }
     if let Some(auth) = env.get(AUTH_KEY).filter(|v| !v.is_empty()) {
         let scheme = env
             .get(AUTH_METHOD_KEY)
@@ -793,6 +827,42 @@ fn http_config(
         }
     }
     Ok(config)
+}
+
+/// The Streamable-HTTP transport for a backend that authenticates with an
+/// OAuth grant. rmcp's `AuthClient` asks the manager for an access token before
+/// each request — refreshing it through the instance's credential store when it
+/// is about to expire — and retries once with a fresh token if the server
+/// rejects the one it sent.
+///
+/// The inner client refuses redirects. rmcp's default follows same-origin 307
+/// and 308, but that client is not nameable from here, and a bearer token is
+/// the one thing that should never follow a redirect it was not issued for.
+fn oauth_transport(
+    manager: AuthorizationManager,
+    config: StreamableHttpClientTransportConfig,
+) -> Result<StreamableHttpClientTransport<AuthClient<reqwest::Client>>> {
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("building http client")?;
+    Ok(StreamableHttpClientTransport::with_client(
+        AuthClient::new(http, manager),
+        config,
+    ))
+}
+
+/// Turn an OAuth backend's connect failure into something a user can act on.
+/// A grant that is gone, expired beyond refresh, or revoked surfaces from rmcp
+/// as the server's 401 challenge; say what to do about it instead.
+fn explain_auth_failure(e: anyhow::Error) -> anyhow::Error {
+    let text = format!("{e:#}").to_ascii_lowercase();
+    if text.contains("authorization required") || text.contains("auth required") {
+        anyhow!("{}", crate::upstream_oauth::NEEDS_AUTHORIZATION)
+    } else {
+        e
+    }
 }
 
 /// Reject an `AUTHORIZATION_METHOD` that is not a bare auth scheme. Per RFC 7235
@@ -873,6 +943,7 @@ mod tests {
             entry: None,
             module: None,
             connect_timeout_secs: None,
+            auth: None,
         }
     }
 
@@ -890,6 +961,7 @@ mod tests {
             None,
             Default::default(),
             20,
+            None,
         )
         .await
         .expect_err("a backend that exits should fail to probe");
@@ -924,6 +996,7 @@ mod tests {
             Some("FILECONTENT"),
             Default::default(),
             20,
+            None,
         )
         .await
         .expect_err("the probe command always exits 1");
@@ -974,6 +1047,7 @@ mod tests {
             Some("CREDS"),
             Default::default(),
             20,
+            None,
         )
         .await
         .expect_err("the probe command always exits 1");
@@ -1012,6 +1086,7 @@ mod tests {
             None,
             limits,
             20,
+            None,
         )
         .await
         .expect_err("the probe command always exits 1");
@@ -1042,15 +1117,35 @@ mod tests {
         let ed = env_dir.to_str().unwrap();
         let a = format!(
             "{:#}",
-            Backend::probe(&def, &env, None, ed, "inst-a", None, Default::default(), 20)
-                .await
-                .expect_err("probe always exits 1")
+            Backend::probe(
+                &def,
+                &env,
+                None,
+                ed,
+                "inst-a",
+                None,
+                Default::default(),
+                20,
+                None
+            )
+            .await
+            .expect_err("probe always exits 1")
         );
         let b = format!(
             "{:#}",
-            Backend::probe(&def, &env, None, ed, "inst-b", None, Default::default(), 20)
-                .await
-                .expect_err("probe always exits 1")
+            Backend::probe(
+                &def,
+                &env,
+                None,
+                ed,
+                "inst-b",
+                None,
+                Default::default(),
+                20,
+                None
+            )
+            .await
+            .expect_err("probe always exits 1")
         );
         // Each child saw a HOME under <env_dir>/home/<its own id> — and the two
         // differ, which is the whole point.
@@ -1098,6 +1193,7 @@ mod tests {
             entry: None,
             module: None,
             connect_timeout_secs: None,
+            auth: None,
         }
     }
 
@@ -1106,7 +1202,7 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        http_config(&http_def("https://example.net/mcp"), &env)
+        http_config(&http_def("https://example.net/mcp"), &env, false)
     }
 
     /// The custom `Authorization` header value, if one was set.
